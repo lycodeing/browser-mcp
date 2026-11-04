@@ -4,6 +4,11 @@
 (function () {
   if (globalThis.__pageBridge) return;
 
+  // 搜索结果 text 的截断上限，必须与 recorder.js 的 TARGET_TEXT_CAP 一致：
+  // 回放时 background.js 用录制存的 target.text 与此处返回的 it.text 做全等比较，
+  // 两侧截断长度不同会让长 label 的定位失败。改这里要同步改 recorder.js。
+  const SEARCH_TEXT_CAP = 100;
+
   function getPageText(maxChars = 50000) {
     const url = location.href;
     const title = document.title;
@@ -80,7 +85,7 @@
         results.push({
           ref,
           role: el.getAttribute('role') || el.tagName.toLowerCase(),
-          text: ((el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim()).slice(0,100),
+          text: ((el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim()).slice(0, SEARCH_TEXT_CAP),
           score: s,
           element: el,
         });

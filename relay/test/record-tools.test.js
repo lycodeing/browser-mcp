@@ -320,7 +320,7 @@ test('record_list / record_export_* 走 relay 本地分支，不发给扩展', a
   assert.equal(sentMessages.length, 0, `不应发消息给扩展: ${JSON.stringify(sentMessages)}`);
 });
 
-test('record_start/record_run/record_delete 走专用方法名发给扩展', async () => {
+test('record_start/record_run 走专用方法名发给扩展；record_delete 在 relay 本地完成', async () => {
   setExtensionWs(fakeWs);
   const client = await connectClient();
 
@@ -330,7 +330,33 @@ test('record_start/record_run/record_delete 走专用方法名发给扩展', asy
   await client.callTool({ name: 'record_run', arguments: { tabId: 7, name: 'f1' } });
   assert.equal(sentMessages[1].method, 'record/run');
 
-  await client.callTool({ name: 'record_delete', arguments: { name: 'f1' } });
-  assert.equal(sentMessages[2].method, 'record/delete');
-  assert.equal(sentMessages[2].params.name, 'f1');
+  // record_delete 只涉及 relay 侧的 flows 目录，绝不能再发给扩展：
+  // 旧实现扩展回发无 id 的 flow/delete，bridge 静默丢弃，用户拿到"已发送删除请求"
+  // 的成功文案但文件永远还在。这里断言文件真的消失（端到端，而非只看消息发出）。
+  await flowsStore.saveFlow('f1', { version: 1, steps: [{ type: 'navigate' }] }, null);
+  const before = sentMessages.length;
+
+  const res = await client.callTool({ name: 'record_delete', arguments: { name: 'f1' } });
+
+  assert.equal(sentMessages.length, before, 'record_delete 不应发消息给扩展');
+  assert.equal(res.isError, undefined);
+  assert.match(res.content[0].text, /Deleted flow "f1"/);
+  assert.deepEqual(await flowsStore.listFlows(), [], '文件必须真的被删除');
+});
+
+test('record_delete 对不存在的流程报"未找到"而非成功删除', async () => {
+  const client = await connectClient();
+  const res = await client.callTool({ name: 'record_delete', arguments: { name: '不存在的流程' } });
+  assert.match(res.content[0].text, /not found; nothing deleted/);
+  assert.equal(res.isError, undefined, '删除不存在的流程不是错误');
+});
+
+test('record_delete 无需扩展连接即可工作（本地文件操作）', async () => {
+  // Chrome 没开、扩展未连接时，用户仍应能删除、列出、导出流程——排障时最需要
+  await flowsStore.saveFlow('离线删除', { version: 1, steps: [] }, null);
+  const client = await connectClient();
+  const res = await client.callTool({ name: 'record_delete', arguments: { name: '离线删除' } });
+  assert.match(res.content[0].text, /Deleted flow/);
+  assert.equal(res.isError, undefined, '不应报 "No browser extension connected"');
+  assert.deepEqual(await flowsStore.listFlows(), []);
 });

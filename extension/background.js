@@ -219,6 +219,64 @@ function recordingState(tabId) {
 }
 
 // relay 专用 method（record/start 等）与 popup 消息（record:*）共用实现
+
+// 把 recorder 注入并激活到 tab 的 frame（frameIds 省略时为全部 frame），返回激活的 frame 数。
+// 首次启动与导航后重注入共用：导航会销毁旧文档的 content script，且 frameId 会重新
+// 分配，所以必须重新采集 frame 并逐 frame 写入新的 __recorderFrameId。
+async function activateRecorderFrames(tabId, frameIds) {
+  const target = frameIds ? { tabId, frameIds } : { tabId, allFrames: true };
+  // 每个 frame 注入一个转发 handler：事件 → chrome.runtime.sendMessage → background。
+  // executeScript 的注入函数无法携带闭包，但各 frame 注入时 result 带自身 frameId，
+  // 先收集再逐 frame 激活，把 frameId 写进 __recorderFrameId（回放定位用）。
+  const prepared = await chrome.scripting.executeScript({
+    target,
+    func: () => {
+      if (!globalThis.__recorder) return false;
+      if (!globalThis.__recorderPrepared) {
+        globalThis.__recorderPrepared = true;
+        chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+          if (msg?.type === 'recorder:activate') {
+            try {
+              globalThis.__recorderFrameId = msg.frameId;
+              globalThis.__recorder.start((record) => {
+                chrome.runtime.sendMessage({ type: 'recorder:event', tabId: msg.tabId, record });
+              });
+            } catch { /* start 重复调用时忽略 */ }
+            reply({ started: true });
+          } else if (msg?.type === 'recorder:ping') {
+            reply({ frameId: msg.frameId });
+          }
+          return false;
+        });
+      }
+      return true;
+    },
+  });
+  const readyFrames = prepared.filter(r => r.result === true);
+  // chrome.runtime.sendMessage 从 SW 发不到自己，必须用 chrome.tabs.sendMessage 发到 tab 的 content script
+  for (const fr of readyFrames) {
+    await chrome.tabs.sendMessage(tabId, {
+      type: 'recorder:activate', tabId, frameId: fr.frameId,
+    }, { frameId: fr.frameId }).catch(() => {});
+  }
+  return readyFrames.length;
+}
+
+// 录制期间某个 frame 加载完成：新文档里没有 content script，recorder 已随旧文档销毁，
+// 必须补注入四个脚本再激活，否则跳转后的操作全部录不到（用户无感知）。
+// 逐 frame 处理即可覆盖两种情形：主框架导航（frameId 0）与录制中新出现的 iframe。
+async function reinjectRecorder(tabId, frameId) {
+  if (!recordingSessions.has(tabId)) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      files: ['content-scripts/accessibility-tree.js', 'content-scripts/page-bridge.js',
+              'content-scripts/frame-link.js', 'content-scripts/recorder.js'],
+    });
+    await activateRecorderFrames(tabId, [frameId]);
+  } catch { /* 受限页面（chrome:// 等）或 frame 已销毁，忽略 */ }
+}
+
 async function toolRecordStart(args) {
   const tabId = args?.tabId;
   if (!Number.isInteger(tabId)) return err('tabId is required');
@@ -235,41 +293,7 @@ async function toolRecordStart(args) {
   recordingSessions.set(tabId, session);
   let frameCount = 0;
   try {
-    // 每个 frame 注入一个转发 handler：事件 → chrome.runtime.sendMessage → background。
-    // executeScript 的注入函数无法携带闭包，但各 frame 注入时 result 带自身 frameId，
-    // 先收集再逐 frame 激活，把 frameId 写进 __recorderFrameId（回放定位用）。
-    const prepared = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      func: () => {
-        if (!globalThis.__recorder) return false;
-        if (!globalThis.__recorderPrepared) {
-          globalThis.__recorderPrepared = true;
-          chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
-            if (msg?.type === 'recorder:activate') {
-              try {
-                globalThis.__recorderFrameId = msg.frameId;
-                globalThis.__recorder.start((record) => {
-                  chrome.runtime.sendMessage({ type: 'recorder:event', tabId: msg.tabId, record });
-                });
-              } catch { /* start 重复调用时忽略 */ }
-              reply({ started: true });
-            } else if (msg?.type === 'recorder:ping') {
-              reply({ frameId: msg.frameId });
-            }
-            return false;
-          });
-        }
-        return true;
-      },
-    });
-    const readyFrames = prepared.filter(r => r.result === true);
-    frameCount = readyFrames.length;
-    // chrome.runtime.sendMessage 从 SW 发不到自己，必须用 chrome.tabs.sendMessage 发到 tab 的 content script
-    for (const fr of readyFrames) {
-      await chrome.tabs.sendMessage(tabId, {
-        type: 'recorder:activate', tabId, frameId: fr.frameId,
-      }, { frameId: fr.frameId }).catch(() => {});
-    }
+    frameCount = await activateRecorderFrames(tabId);
     if (!frameCount) throw new Error('recorder content script not present in any frame');
   } catch (e) {
     recordingSessions.delete(tabId);
@@ -315,13 +339,24 @@ async function toolRecordStop(args) {
       frames: session.frames.map(({ stepIndex, dataUrl, width, height, capturedAt }) =>
         ({ stepIndex, dataUrl, width, height, capturedAt })),
     };
-    // fire-and-forget：relay 侧 record/stop 的 result.saveFlow 会在 MCP 层落盘，
-    // 这里同时发一条 flow/save 供 popup 直连路径（不经 relay MCP）使用
-    sendMsg({ method: 'flow/save', params: { tabId, saveFlow, saveTo: args.saveTo ?? null } });
+    // 落盘由调用方完成，扩展这里只把载荷交出去：
+    // - MCP 路径：relay 读 result.saveFlow 后自行落盘（见 relay 的 relay() 函数）
+    // - popup 路径：popupRecordStop 适配器 await flow/save 拿真实回执
+    // 旧实现在这里 fire-and-forget 发一条 flow/save，但 relay 侧当时没有 handler，
+    // popup 停止录制永远不落盘、却仍显示"已保存"。
     result.content.push({ type: 'text', text: `Saving flow "${args.name}" to relay (~/.browser-mcp/flows/)` });
-    result.saveFlow = saveFlow; // relay 侧读到该字段后落盘
+    result.saveFlow = saveFlow;
   }
   return result;
+}
+
+// 从 relay 拉流程列表。relay 现在直接回裸数组；兼容旧的 {flows:[...]} 包装形态，
+// 避免扩展与 relay 版本错配时整张列表不可用。
+async function fetchFlows() {
+  const res = await requestFromRelay('flow/list', {}, 5000);
+  const flows = Array.isArray(res) ? res : (Array.isArray(res?.flows) ? res.flows : null);
+  if (!flows) throw new Error('Relay returned no flow list');
+  return flows;
 }
 
 async function toolRecordList() {
@@ -330,11 +365,10 @@ async function toolRecordList() {
   }
   let flows;
   try {
-    flows = await requestFromRelay('flow/list', {}, 5000);
+    flows = await fetchFlows();
   } catch (e) {
     return err(e.message);
   }
-  if (!Array.isArray(flows)) return err('Relay returned no flow list');
   const lines = flows.map(f =>
     `${f.name} | ${f.steps} step(s)${f.gifSize ? ` | gif ${(f.gifSize / 1024).toFixed(0)}KB` : ''}${f.recordedAt ? ` | ${f.recordedAt}` : ''}`);
   return ok([{ type: 'text', text: flows.length ? `${flows.length} flow(s):\n${lines.join('\n')}` : 'No saved flows' }]);
@@ -425,40 +459,47 @@ function describeTarget(target) {
   return parts.join(' ') || JSON.stringify(target).slice(0, 120);
 }
 
-// target 多路兜底定位：text → aria/placeholder → role+tag → cssPath，
-// 前三级限制在录制时的 frame（若有），返回 { ref } 或 { error, candidates }
+// target 多路兜底定位：text → aria/placeholder → role+tag → cssPath。
+// frameId 只作为**软偏好**（同分时优先），不做硬过滤：录制时写入的是当次会话的数字
+// frameId，回放时页面重新导航后 chrome.scripting 会重新分配 frameId，硬过滤会把
+// 同 URL iframe 里的正确匹配滤掉，导致回放整步失败。
+const TARGET_TEXT_CAP = 100; // 与 recorder.js / page-bridge.js 的截断上限一致
+// 命中在录制 frame 里时加 1 分偏好，使同分候选优先取原 frame 的元素
+const frameBonus = (prefFrame, frameId) => (prefFrame !== null && frameId === prefFrame ? 1 : 0);
+
 async function findElementByTarget(tabId, target) {
   if (!target) return { error: 'empty target' };
   await ensureCs(tabId);
-  const frameIds = Number.isInteger(target.frameId) && target.frameId > 0 ? [target.frameId] : undefined;
+  const prefFrame = Number.isInteger(target.frameId) && target.frameId > 0 ? target.frameId : null;
 
   if (target.text) {
     const perFrame = await searchAllFrames(tabId, target.text, 20);
-    const frames = frameIds ? perFrame.filter(f => frameIds.includes(f.frameId)) : perFrame;
+    const want = target.text.slice(0, TARGET_TEXT_CAP);
     let best = null;
-    for (const f of frames) {
+    for (const f of perFrame) {
       for (const it of f.items) {
-        if (it.text === target.text && (!best || it.score > best.score)) {
-          best = { ...it, frameId: f.frameId };
-        }
+        // 双侧同长度截断后比较：录制侧与搜索侧的截断上限即使漂移也不至于整级失效
+        if ((it.text || '').slice(0, TARGET_TEXT_CAP) !== want) continue;
+        const rank = it.score + frameBonus(prefFrame, f.frameId);
+        if (!best || rank > best.rank) best = { ...it, frameId: f.frameId, rank };
       }
     }
     if (best) return { ref: formatRef(best.frameId, best.ref) };
   }
 
   if (target.ariaLabel || target.placeholder) {
-    const found = await findByAria(tabId, target, frameIds);
+    const found = await findByAria(tabId, target, prefFrame);
     if (found) return found;
   }
 
   if (target.role && target.tag) {
-    const found = await findByAria(tabId, target, frameIds);
+    const found = await findByAria(tabId, target, prefFrame);
     if (found) return found;
   }
 
   if (target.cssPath) {
     const results = await chrome.scripting.executeScript({
-      target: frameIds ? { tabId, frameIds } : { tabId, allFrames: true },
+      target: { tabId, allFrames: true },
       func: (cssPath) => {
         const el = document.querySelector(cssPath);
         if (!el) return null;
@@ -467,7 +508,9 @@ async function findElementByTarget(tabId, target) {
       },
       args: [target.cssPath],
     }).catch(() => []);
-    const hit = results.find(r => r.result);
+    const hits = results.filter(r => r.result);
+    // 优先取录制 frame 里的命中；frameId 变了就退回任意命中，好过整步失败
+    const hit = hits.find(r => r.frameId === prefFrame) || hits[0];
     if (hit) return { ref: formatRef(hit.frameId, hit.result.ref) };
   }
 
@@ -485,20 +528,23 @@ async function findElementByTarget(tabId, target) {
   };
 }
 
-// aria-label / placeholder / role+tag 匹配：遍历可交互元素，属性值归一空白后比较
-async function findByAria(tabId, target, frameIds) {
+// aria-label / placeholder / role+tag 匹配：遍历可交互元素，属性值归一空白后比较。
+// prefFrame 为软偏好（同分优先），不限制搜索范围——见 findElementByTarget 的说明。
+async function findByAria(tabId, target, prefFrame) {
   const attr = {};
-  if (target.ariaLabel) attr.ariaLabel = target.ariaLabel;
-  if (target.placeholder) attr.placeholder = target.placeholder;
+  // 录制侧的属性值被截断到 TARGET_TEXT_CAP，比较前必须同样截断页面属性值，
+  // 否则超过上限的长 aria-label/placeholder 永远比不上（旧实现的第二处口径不一致）。
+  if (target.ariaLabel) attr.ariaLabel = String(target.ariaLabel).slice(0, TARGET_TEXT_CAP);
+  if (target.placeholder) attr.placeholder = String(target.placeholder).slice(0, TARGET_TEXT_CAP);
   if (target.role) attr.role = target.role;
   if (target.tag) attr.tag = target.tag;
   const results = await chrome.scripting.executeScript({
-    target: frameIds ? { tabId, frameIds } : { tabId, allFrames: true },
-    func: (a) => {
+    target: { tabId, allFrames: true },
+    func: (a, cap) => {
       const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
       const matches = (el) => {
-        if (a.ariaLabel && norm(el.getAttribute('aria-label') || el.getAttribute('title')) !== a.ariaLabel) return false;
-        if (a.placeholder && norm(el.getAttribute('placeholder')) !== a.placeholder) return false;
+        if (a.ariaLabel && norm(el.getAttribute('aria-label') || el.getAttribute('title')).slice(0, cap) !== a.ariaLabel) return false;
+        if (a.placeholder && norm(el.getAttribute('placeholder')).slice(0, cap) !== a.placeholder) return false;
         const role = el.getAttribute('role') || el.tagName.toLowerCase();
         if (a.role && norm(role) !== a.role) return false;
         if (a.tag && el.tagName.toLowerCase() !== a.tag) return false;
@@ -506,19 +552,19 @@ async function findByAria(tabId, target, frameIds) {
       };
       const tree = globalThis.__accessibilityTree;
       if (!tree) return null;
-      const out = [];
       for (const el of document.querySelectorAll('a,button,input,select,textarea,[role]')) {
         if (!matches(el)) continue;
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
-        out.push({ ref: tree.getOrAssignRef(el) });
-        if (out.length >= 1) break;
+        return { ref: tree.getOrAssignRef(el) };
       }
-      return out[0] || null;
+      return null;
     },
-    args: [attr],
+    args: [attr, TARGET_TEXT_CAP],
   }).catch(() => []);
-  const hit = results.find(r => r.result);
+  const hits = results.filter(r => r.result);
+  // 优先取录制 frame 里的命中；frameId 变了就退回任意命中
+  const hit = hits.find(r => r.frameId === prefFrame) || hits[0];
   return hit ? { ref: formatRef(hit.frameId, hit.result.ref) } : null;
 }
 
@@ -526,24 +572,57 @@ async function toolRecordDelete(args) {
   const name = args?.name;
   if (!name) return err('name is required');
   if (!ws || ws.readyState !== WebSocket.OPEN) return err('Relay not connected; record_delete needs the relay');
-  sendMsg({ method: 'flow/delete', params: { name } });
-  return ok([{ type: 'text', text: `Delete request for flow "${name}" sent to relay` }]);
+  // 必须等 relay 回执再报结果：旧的 sendMsg fire-and-forget 无论删没删都返回
+  // "已发送删除请求"，而 relay 侧根本没有 flow/delete handler，文件永远还在。
+  let res;
+  try {
+    res = await requestFromRelay('flow/delete', { name }, 5000);
+  } catch (e) {
+    return err(`Failed to delete flow "${name}": ${e.message}`);
+  }
+  if (!res?.deleted) return ok([{ type: 'text', text: `Flow "${name}" not found; nothing deleted` }]);
+  return ok([{ type: 'text', text: `Deleted flow "${name}"` }]);
 }
 
-async function toolRecordExportGif(args) {
-  const name = args?.name;
-  if (!name) return err('name is required');
-  if (!ws || ws.readyState !== WebSocket.OPEN) return err('Relay not connected; record_export_gif runs on the relay');
-  sendMsg({ method: 'flow/export', params: { name, kind: 'gif', saveTo: args.saveTo ?? null } });
-  return ok([{ type: 'text', text: `GIF export request for "${name}" sent to relay (default: user home dir; pass saveTo for a specific dir)` }]);
+// popup 的「导出」按钮：向 relay 要一个只读下载 URL，再交给 chrome.downloads。
+// GIF 二进制不走 WS 消息通道（数 MB 会与录制帧载荷抢同一条连接）。
+// 注意这里必须是普通函数（工厂）：写成 async 会返回 Promise 而非 handler。
+function toolRecordExport(kind) {
+  return async (args) => {
+    const name = args?.name;
+    if (!name) return err('name is required');
+    if (!ws || ws.readyState !== WebSocket.OPEN) return err(`Relay not connected; the ${kind} lives on the relay`);
+    let res;
+    try {
+      res = await requestFromRelay('flow/export', { name, kind }, 10000);
+    } catch (e) {
+      return err(`Failed to export ${kind} for "${name}": ${e.message}`);
+    }
+    if (!res?.url) return err(`Relay returned no download URL for "${name}"`);
+    const result = ok([{ type: 'text', text: `${kind.toUpperCase()} for "${name}" ready at ${res.url}` }]);
+    result.downloadUrl = res.url; // popup 用这个字段触发下载
+    return result;
+  };
 }
 
-async function toolRecordExportJson(args) {
-  const name = args?.name;
-  if (!name) return err('name is required');
-  if (!ws || ws.readyState !== WebSocket.OPEN) return err('Relay not connected; record_export_json runs on the relay');
-  sendMsg({ method: 'flow/export', params: { name, kind: 'json', saveTo: args.saveTo ?? null } });
-  return ok([{ type: 'text', text: `JSON export request for "${name}" sent to relay (default: user home dir; pass saveTo for a specific dir)` }]);
+const toolRecordExportGif = toolRecordExport('gif');
+const toolRecordExportJson = toolRecordExport('json');
+
+// 取消录制：停表并丢弃已录步骤，与 record_stop 的区别是绝不落盘。
+async function toolRecordCancel(args) {
+  const tabId = args?.tabId;
+  if (!Number.isInteger(tabId)) return err('tabId is required');
+  const session = recordingSessions.get(tabId);
+  if (!session) return err(`No recording in progress on tab ${tabId}`);
+  const discarded = session.steps.length;
+  recordingSessions.delete(tabId);
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => { globalThis.__recorder?.stop(); },
+    });
+  } catch { /* 页面可能已导航，忽略 */ }
+  return ok([{ type: 'text', text: `Recording cancelled on tab ${tabId} (${discarded} step(s) discarded)` }]);
 }
 
 const refNotFound = (refStr) => parseRef(refStr)?.frameId
@@ -1546,6 +1625,16 @@ const EXT_TOOL_TIMEOUTS = { wait_for: 135000, downloads: 620000, save_pdf: 70000
 function ok(content) { return { content }; }
 function err(msg) { return { content:[{type:'text',text:`Error: ${msg}`}], isError:true }; }
 
+// MCP 形态 → popup 形态：popup 只认 { error? } 加各操作自己的字段。
+// 成功时取首个 text 项作为 detail，失败（isError）时把它转成 error 字符串——
+// 少了这一层，popup 的 `if (res.error)` 永远不命中，报错也会弹成功提示。
+function mcpToPopup(result) {
+  if (!result) return { error: '后台无响应' };
+  const text = (result.content || []).filter(c => c?.type === 'text').map(c => c.text).join('\n');
+  if (result.isError) return { error: text.replace(/^Error:\s*/, '') || '操作失败' };
+  return { ok: true, detail: text };
+}
+
 // 同一标签页的写操作串行执行；读操作与 handle_dialog 不排队（manual 弹窗会卡住持锁的点击）
 // click 是拆出的顶层写工具，与 computer 的点击 action 同级排队
 const QUEUED_ACTIONS = new Set(['left_click','right_click','double_click','triple_click',
@@ -1754,6 +1843,15 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   }
 });
 
+// 录制期间的 frame 加载完成 → 补注入并重新激活 recorder（见 reinjectRecorder）。
+// onUpdated 只对主框架的 status 变化触发，拿不到子 frame；webNavigation.onCompleted
+// 逐 frame 触发，同时覆盖「主框架导航」与「录制中新出现的 iframe」两种丢录场景。
+// 重复激活是安全的：recorder.js 的 __recorder/__recorderPrepared 守卫防重复注册，
+// start() 只是替换 handler；未录制时 reinjectRecorder 首行即返回。
+chrome.webNavigation.onCompleted.addListener((details) => {
+  reinjectRecorder(details.tabId, details.frameId);
+});
+
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   // content script 的录制事件上报（各 frame 的 __recorder 转发）
   if (msg?.type === 'recorder:event') {
@@ -1761,18 +1859,53 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     reply({ ok: true });
     return false;
   }
-  // popup 的录制面板入口：复用 record_* 工具 handler，统一 MCP/双端行为。
-  // popup 消息参数直接平铺在 msg 上（tabId/name/...），与工具参数形状一致。
+  // popup 的录制面板入口：复用 record_* 工具 handler，但必须经适配层转换返回形态。
+  // popup 消费 {error?, stepsCount?, flows?, downloadUrl?}，而 record_* 工具返回 MCP 形态
+  // {content, isError}——直接把 MCP 结果丢给 popup 会让 res.error/res.flows/res.stepsCount
+  // 全 undefined：handler 报错时 popup 仍显示成功、流程列表恒为空、步数恒为 0。
+  // popup 消息参数平铺在 msg 上（tabId/name/...），与工具参数形状一致，故 args = msg.args || msg。
   const RECORD_POPUP_HANDLERS = {
-    'record:start': toolRecordStart,
-    'record:stop': toolRecordStop,
-    'record:list': toolRecordList,
-    'record:run': toolRecordRun,
-    'record:delete': toolRecordDelete,
+    'record:start': async (args) => mcpToPopup(await toolRecordStart(args)),
+    'record:run': async (args) => mcpToPopup(await toolRecordRun(args)),
+    'record:delete': async (args) => mcpToPopup(await toolRecordDelete(args)),
+    'record:cancel': async (args) => mcpToPopup(await toolRecordCancel(args)),
+    'record:list': async () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return { error: 'Relay 未连接，流程数据在 relay 侧' };
+      try {
+        return { ok: true, flows: await fetchFlows() };
+      } catch (e) {
+        return { error: e.message };
+      }
+    },
+    'record:stop': async (args) => {
+      const result = await toolRecordStop(args);
+      const popupReply = mcpToPopup(result);
+      if (popupReply.error) return popupReply;
+      // popup 路径不经 relay MCP，落盘必须在这里 await flow/save 拿真实回执，
+      // 否则会显示"已保存"但文件根本不存在（旧实现的 bug）。
+      const saveFlow = result.saveFlow;
+      if (!saveFlow) return { ...popupReply, stepsCount: 0 };
+      // saveGif=false 时丢弃已抓的帧只存步骤（captureGif 在 start 时已定，这里控制是否保留 GIF）
+      const payload = args.saveGif === false ? { ...saveFlow, frames: [] } : saveFlow;
+      try {
+        await requestFromRelay('flow/save', { saveFlow: payload, saveTo: args.saveTo ?? null }, 60000);
+      } catch (e) {
+        return { error: `录制已停止但保存失败：${e.message}` };
+      }
+      return { ...popupReply, stepsCount: payload.flow?.steps?.length ?? 0 };
+    },
+    'record:exportGif': async (args) => {
+      const result = await toolRecordExportGif(args);
+      const popupReply = mcpToPopup(result);
+      if (popupReply.error) return popupReply;
+      return { ...popupReply, downloadUrl: result.downloadUrl };
+    },
   };
   const popupHandler = RECORD_POPUP_HANDLERS[msg?.type];
   if (popupHandler) {
-    Promise.resolve(popupHandler(msg.args || msg)).then(reply);
+    Promise.resolve(popupHandler(msg.args || msg))
+      .then(reply)
+      .catch((e) => reply({ error: e?.message || String(e) }));
     return true; // 异步 sendResponse
   }
   if (msg.type === 'record:getState') {

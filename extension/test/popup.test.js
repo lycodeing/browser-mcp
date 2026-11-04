@@ -1,7 +1,12 @@
 // popup-utils.js 的测试：popup 拆出纯函数后，格式化/校验/消息协议可在 node --test 下直测。
+// 末尾另有一组 popup ↔ background 契约测试：断言 popup 发出的每个消息类型在 background
+// 都有处理且返回形态经适配层转换（只读源码文本，不求值 background.js）。
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   MSG, formatElapsed, formatSize, validateFlowName, formatRecordedAt, formatFlowMeta,
 } from '../popup-utils.js';
@@ -106,4 +111,51 @@ test('消息类型常量与 background.js 的 onMessage 分发约定一致', () 
 test('消息常量无重复值（一个 type 泄漏到多个语义会导致 background 分发错乱）', () => {
   const values = Object.values(MSG);
   assert.equal(new Set(values).size, values.length);
+});
+
+// ── popup ↔ background 契约 ───────────────────────────────────────────────────
+// 只断言常量值是不够的（旧测试正止于此）：popup 发出的每个消息类型都必须在 background
+// 有对应处理，否则 reply 永不被调用、popup 收到 null，用户看到「后台无响应」或假成功。
+// 'record:cancel' 与 'record:exportGif' 曾因映射表漏配而整体失效，这里锁死。
+
+const BACKGROUND_SRC = readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'background.js'),
+  'utf8',
+);
+
+/** 从源码取出 RECORD_POPUP_HANDLERS 映射表的 key 列表 */
+function popupHandlerTypes() {
+  const block = BACKGROUND_SRC.match(/const RECORD_POPUP_HANDLERS = \{([\s\S]*?)\n {2}\};/);
+  assert.ok(block, 'background.js 应存在 RECORD_POPUP_HANDLERS 映射表');
+  return [...block[1].matchAll(/'([^']+)':/g)].map((m) => m[1]);
+}
+
+test('popup 发送的每个消息类型在 background 都有处理（防「常量加了 handler 忘了」）', () => {
+  const handlers = popupHandlerTypes();
+  for (const type of Object.values(MSG)) {
+    // 三个非录制面板消息走映射表之外的独立 if 分支
+    const covered = handlers.includes(type)
+      || BACKGROUND_SRC.includes(`msg.type === '${type}'`);
+    assert.ok(covered, `消息类型 ${type} 在 background.js 中无人处理，popup 会收到 null`);
+  }
+});
+
+test('录制面板 handler 返回 popup 形态（经 mcpToPopup 适配或直接构造 ok/error）', () => {
+  // record_* 工具返回 MCP 形态 {content, isError}，popup 只认 {error?, ...}。
+  // 缺了适配层时 popup 的 res.error/res.stepsCount/res.flows 全为 undefined：
+  // 报错也弹成功提示、流程列表恒为空、步数恒为 0。
+  assert.ok(BACKGROUND_SRC.includes('function mcpToPopup('), 'background.js 应定义 mcpToPopup 适配器');
+  const handlers = popupHandlerTypes();
+  assert.ok(handlers.includes(MSG.RECORD_CANCEL), '取消录制必须有 handler（曾漏配导致假成功）');
+  assert.ok(handlers.includes(MSG.RECORD_EXPORT_GIF), '导出 GIF 必须有 handler（曾漏配导致「后台无响应」）');
+  for (const type of handlers) {
+    // 取出该 key 到下一个 key 之间的实现体
+    const start = BACKGROUND_SRC.indexOf(`'${type}': async`);
+    assert.ok(start >= 0, `${type} 应是 async handler`);
+    const body = BACKGROUND_SRC.slice(start, start + 1200);
+    assert.ok(
+      body.includes('mcpToPopup') || body.includes('ok: true'),
+      `${type} 的 handler 未适配返回形态，popup 会按 MCP 形态误判成功`,
+    );
+  }
 });

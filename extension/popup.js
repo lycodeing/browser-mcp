@@ -141,7 +141,8 @@ document.getElementById('cancel-btn').onclick = () => {
   getActiveTab((tabId) => {
     if (tabId == null) return showError('未找到活动标签页');
     send({ type: MSG.RECORD_CANCEL, tabId }, (res) => {
-      if (res && res.error) return showError(res.error);
+      if (!res) return showError('后台无响应，取消状态未知');
+      if (res.error) return showError(res.error);
       showSuccess('已取消录制');
       resetRecordForm();
       updateRecordingState({ isRecording: false });
@@ -214,7 +215,12 @@ function exportFlowGif(name) {
   send({ type: MSG.RECORD_EXPORT_GIF, name }, (res) => {
     if (!res) return showError('后台无响应');
     if (res.error) return showError(res.error);
-    showSuccess('GIF 已开始下载');
+    if (!res.downloadUrl) return showError('relay 未返回下载地址');
+    // relay 的只读 /flows 路由给出下载 URL，交给浏览器下载（GIF 二进制不经 WS 通道）
+    chrome.downloads.download({ url: res.downloadUrl, saveAs: true }, () => {
+      void chrome.runtime.lastError;
+      showSuccess(`GIF「${name}」已开始下载`);
+    });
   });
 }
 

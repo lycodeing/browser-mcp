@@ -621,7 +621,6 @@ const RecordMethod = Object.freeze({
   record_start: 'record/start',
   record_stop: 'record/stop',
   record_run: 'record/run',
-  record_delete: 'record/delete',
 });
 
 /** sendToExtension 的错误包装：与 invokeTool 分支的报错形态一致 */
@@ -639,24 +638,25 @@ async function invokeMethod(method, args, timeoutMs) {
 // ─── Relay helper: call bridge and format MCP response ──────────────────────
 
 async function relay(tool, args) {
-  if (!isConnected()) {
-    return {
-      content: [{
-        type: 'text',
-        text: 'Error: No browser extension connected. Install and enable the browser-mcp extension in Chrome.',
-      }],
-      isError: true,
-    };
-  }
-
-  // 录制工具集的本地服务分支：扩展不参与的数据操作直接在 relay 完成。
-  // record_list 有本地索引但需扩展确认录制状态，统一走扩展分支。
+  // 录制工具集的本地服务分支：这些操作只涉及 relay 侧的 flows 目录，扩展不参与，
+  // 因此必须在连接检查**之前**处理——Chrome 没开时用户仍应能列出、导出、删除流程
+  // （排障时最需要）。record_list / record_delete / record_export_* 都走这里。
   try {
     const localOnly = await handleRecordLocal(tool, args);
     if (localOnly) return localOnly;
   } catch (err) {
     return {
       content: [{ type: 'text', text: `Error [${err.code || 'TOOL_ERROR'}]: ${err.message}` }],
+      isError: true,
+    };
+  }
+
+  if (!isConnected()) {
+    return {
+      content: [{
+        type: 'text',
+        text: 'Error: No browser extension connected. Install and enable the browser-mcp extension in Chrome.',
+      }],
       isError: true,
     };
   }
@@ -718,7 +718,11 @@ async function handleRecordLocal(tool, args) {
         const parts = [f.name];
         parts.push(`${f.steps} step${f.steps === 1 ? '' : 's'}`);
         parts.push(f.gifSize ? `gif ${formatSize(f.gifSize)}` : 'no gif');
-        if (f.recordedAt) parts.push(new Date(f.recordedAt).toISOString());
+        // 手改过的坏文件可能带非法 recordedAt：单个条目降级显示，不能拖垮整张列表
+        if (f.recordedAt) {
+          const ts = Date.parse(f.recordedAt);
+          parts.push(Number.isFinite(ts) ? new Date(ts).toISOString() : `recordedAt: ${f.recordedAt} (invalid)`);
+        }
         return parts.join(' | ');
       });
       return {
@@ -727,6 +731,19 @@ async function handleRecordLocal(tool, args) {
           text: flows.length === 0
             ? 'No saved flows. Use record_start / record_stop with a name to create one.'
             : `${flows.length} flow(s):\n${lines.join('\n')}`,
+        }],
+      };
+    }
+    case 'record_delete': {
+      // 流程数据就在 relay 侧，直接删——不要绕扩展一圈（旧实现扩展回发无 id 的
+      // flow/delete，bridge 静默丢弃，用户拿到"已发送删除请求"但文件永远还在）。
+      const deleted = await flowsStore.deleteFlow(args.name);
+      return {
+        content: [{
+          type: 'text',
+          text: deleted
+            ? `Deleted flow "${args.name}" (json + gif removed)`
+            : `Flow "${args.name}" not found; nothing deleted`,
         }],
       };
     }
@@ -781,17 +798,64 @@ export function startMcpServer(port = 3000) {
   // 启动时异步清理过期的 spill 落盘图（超过 1 小时），失败不影响服务
   cleanupSpillFiles().catch(() => {});
 
-  // 扩展主动请求：popup 的 record_list / record_run 需要拉 flows 目录的数据，
-  // 通过 {id, method:'flow/*'} 消息直接发给 relay，由这里回执。
-  onExtensionRequest('flow/list', async () => ({ flows: await flowsStore.listFlows() }));
+  // 扩展主动请求：popup 的录制面板不经 relay MCP，直接用 {id, method:'flow/*'} 消息
+  // 找 relay 操作 flows 目录，由这里回执。返回形态与 flow/load 一致（裸数据本体），
+  // 扩展侧拿到即用，不再包一层 {flows:[...]}（旧形态扩展按数组校验会恒判失败）。
+  onExtensionRequest('flow/list', async () => await flowsStore.listFlows());
   onExtensionRequest('flow/load', async ({ name }) => {
     if (!name) throw new Error('flow/load requires params.name');
-    // 直接返回 flow 本体，扩展侧的 flow.steps 需要能直接命中
     return await flowsStore.loadFlow(name);
+  });
+  // popup 停止录制后落盘：与 MCP record_stop 的 saveFlow 分支共用同一函数
+  onExtensionRequest('flow/save', async ({ saveFlow, saveTo }) => {
+    if (!saveFlow) throw new Error('flow/save requires params.saveFlow');
+    return await saveFlowFromResult(saveFlow, saveTo ?? null);
+  });
+  onExtensionRequest('flow/delete', async ({ name }) => {
+    if (!name) throw new Error('flow/delete requires params.name');
+    return { deleted: await flowsStore.deleteFlow(name) };
+  });
+  // popup 的「导出 GIF/JSON」按钮：返回可直接交给 chrome.downloads 的下载 URL。
+  // 二进制不走 WS 消息通道（GIF 可达数 MB，会与录制帧载荷抢同一条连接），
+  // 由下面的 /flows 静态路由按需读盘。
+  onExtensionRequest('flow/export', async ({ name, kind }) => {
+    if (!name) throw new Error('flow/export requires params.name');
+    const ext = kind === 'json' ? 'json' : 'gif';
+    const safe = flowsStore.sanitizeName(name);
+    const file = path.join(flowsStore.getFlowsDir(), `${safe}.${ext}`);
+    try {
+      await fsp.access(file);
+    } catch {
+      throw new Error(`Flow "${safe}" has no ${ext.toUpperCase()} to export`
+        + (ext === 'gif' ? ' (recorded with captureGif:false?)' : ''));
+    }
+    return { url: `http://127.0.0.1:${port}/flows/${encodeURIComponent(safe)}.${ext}`, name: safe };
   });
   // intercept_add 的 bodyBase64 上限 1 MB（解码后），base64 后约 1.4 MB，再经 JSON 包装需留余量；
   // 默认 100 KB 会让大二进制 Mock 直接 413。network_detail 的响应体也走同一通道。
   app.use(express.json({ limit: '8mb' }));
+
+  // 流程文件的只读下载路由（popup 的导出 GIF/JSON 用）。
+  // 只认 flows 目录下的 <安全名>.gif|.json：文件名经 sanitizeName 白名单化后再比对，
+  // 杜绝 ../ 穿越与任意扩展名读取。
+  app.get('/flows/:file', async (req, res) => {
+    const raw = String(req.params.file || '');
+    const ext = raw.endsWith('.gif') ? 'gif' : raw.endsWith('.json') ? 'json' : null;
+    if (!ext) return res.status(400).json({ error: 'Only .gif and .json flow files are served' });
+    const base = raw.slice(0, -(ext.length + 1));
+    const safe = flowsStore.sanitizeName(base);
+    // 安全化后与原值不一致，说明带了路径分隔符或危险字符
+    if (!safe || safe !== base) return res.status(400).json({ error: 'Invalid flow name' });
+    const file = path.join(flowsStore.getFlowsDir(), `${safe}.${ext}`);
+    try {
+      await fsp.access(file);
+    } catch {
+      return res.status(404).json({ error: `Flow file not found: ${safe}.${ext}` });
+    }
+    res.setHeader('Content-Type', ext === 'gif' ? 'image/gif' : 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safe)}.${ext}"`);
+    res.sendFile(file);
+  });
 
   // Status endpoint
   app.get('/', (_req, res) => {
