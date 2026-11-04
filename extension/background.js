@@ -148,7 +148,8 @@ async function ensureCs(tabId) {
   await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     files: ['content-scripts/accessibility-tree.js', 'content-scripts/page-bridge.js',
-            'content-scripts/frame-link.js', 'content-scripts/recorder.js'],
+            'content-scripts/frame-link.js', 'content-scripts/form-value.js',
+            'content-scripts/recorder.js'],
   });
 }
 
@@ -159,8 +160,35 @@ async function ensureCs(tabId) {
 
 // tabId -> RecordingSession
 const recordingSessions = new Map();
-// 录制中高亮走 executeScript 注入；captureScreenshot 需要 CDP，先确保已附加
-async function captureGifFrame(tabId, session, record) {
+
+// GIF 帧数上限。所有帧的 base64 会塞进 record_stop 的**单条** WS 响应，每帧 960px
+// JPEG 约 1-2MB：不设上限时一次几分钟的录制就能撑出上百 MB 载荷，触发 ws 断连
+// 直接丢光整段录制，或在 relay 侧 JSON.parse + RGBA 解码时打出内存尖峰。
+// 超限后按 stride 折半抽样（见 thinFrames），保留首尾与全程覆盖而非只留开头。
+const MAX_GIF_FRAMES = 60;
+
+/**
+ * 帧数超限时折半抽样：保留偶数下标的帧，并把采样步长翻倍，使后续每 stride 个事件
+ * 才抓一帧。GIF 的播放节奏完全由每帧的 capturedAt 决定（relay 侧按相邻帧时间差算
+ * delay），所以丢中间帧只会让画面跳转更快，不会错乱时间轴。
+ * 返回丢弃的帧数。
+ */
+function thinFrames(session) {
+  const frames = session.frames;
+  if (frames.length <= MAX_GIF_FRAMES) return 0;
+  const kept = frames.filter((_f, i) => i % 2 === 0);
+  const dropped = frames.length - kept.length;
+  session.frames = kept;
+  session.frameStride = (session.frameStride || 1) * 2;
+  session.droppedFrames = (session.droppedFrames || 0) + dropped;
+  return dropped;
+}
+
+// 录制中高亮走 executeScript 注入；captureScreenshot 需要 CDP，先确保已附加。
+// stepIndex 必须在调用入口就快照：本函数不被 await（fire-and-forget），若等内部多次
+// await（ensureCdp、executeScript、sleep、截图）之后再读 session.steps.length，期间
+// 到达的新事件会让帧错标到后面的步骤上。
+async function captureGifFrame(tabId, session, record, stepIndex) {
   try {
     await ensureCdp(tabId);
   } catch {
@@ -185,11 +213,12 @@ async function captureGifFrame(tabId, session, record) {
       format: 'jpeg', quality: 70, maxDimension: 960,
     });
     session.frames.push({
-      stepIndex: session.steps.length - 1,
+      stepIndex,
       dataUrl: `data:image/jpeg;base64,${data}`,
       width, height,
       capturedAt: Date.now(),
     });
+    thinFrames(session);
   } catch {
     // 单帧失败不影响录制继续
   }
@@ -201,7 +230,11 @@ function handleRecorderEvent(tabId, record) {
   if (!session || !record?.step?.tool) return;
   session.steps.push(record.step);
   session.lastEventAt = Date.now();
-  if (session.captureGif) captureGifFrame(tabId, session, record);
+  // 抽样步长：并发 fire-and-forget 抓帧下用事件序号取模决定是否抓这一帧
+  const stride = session.frameStride || 1;
+  if (session.captureGif && (session.steps.length - 1) % stride === 0) {
+    captureGifFrame(tabId, session, record, session.steps.length - 1);
+  }
 }
 
 function recordingState(tabId) {
@@ -271,7 +304,8 @@ async function reinjectRecorder(tabId, frameId) {
     await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
       files: ['content-scripts/accessibility-tree.js', 'content-scripts/page-bridge.js',
-              'content-scripts/frame-link.js', 'content-scripts/recorder.js'],
+              'content-scripts/frame-link.js', 'content-scripts/form-value.js',
+              'content-scripts/recorder.js'],
     });
     await activateRecorderFrames(tabId, [frameId]);
   } catch { /* 受限页面（chrome:// 等）或 frame 已销毁，忽略 */ }
@@ -289,6 +323,9 @@ async function toolRecordStart(args) {
     frames: [],
     captureGif: args.captureGif !== false,
     lastEventAt: Date.now(),
+    // GIF 帧抽样：stride=1 表示每个事件都抓帧；超限后 thinFrames 会翻倍
+    frameStride: 1,
+    droppedFrames: 0,
   };
   recordingSessions.set(tabId, session);
   let frameCount = 0;
@@ -322,11 +359,18 @@ async function toolRecordStop(args) {
     recordedAt: new Date(session.startedAt).toISOString(),
     steps,
   };
+  // 抓帧是 fire-and-forget 并发进行的，push 顺序可能与时间顺序不一致；relay 侧
+  // frameDelay 按相邻帧的 capturedAt 差值算播放时长，乱序会让它退化成固定上限间隔。
+  const frames = [...session.frames].sort((a, b) => (a.capturedAt || 0) - (b.capturedAt || 0));
   const lines = steps.map((s, i) => `${i + 1}. [${s.tool}] ${s.note || ''}`);
-  const gif = session.frames.length ? `, ${session.frames.length} frames` : '';
+  const gif = frames.length ? `, ${frames.length} frames` : '';
+  // 帧数超限抽样丢弃时必须告知，不能让用户以为 GIF 覆盖了全部操作
+  const dropped = session.droppedFrames
+    ? ` (GIF frames sampled: ${session.droppedFrames} dropped to stay under ${MAX_GIF_FRAMES} frames)`
+    : '';
   const result = ok([{
     type: 'text',
-    text: `Recording stopped: ${steps.length} step(s)${gif}\n\n${lines.join('\n') || '(no steps)'}\n\n${JSON.stringify(steps)}`,
+    text: `Recording stopped: ${steps.length} step(s)${gif}${dropped}\n\n${lines.join('\n') || '(no steps)'}\n\n${JSON.stringify(steps)}`,
   }]);
 
   if (args.name) {
@@ -336,7 +380,7 @@ async function toolRecordStop(args) {
     const saveFlow = {
       name: args.name,
       flow,
-      frames: session.frames.map(({ stepIndex, dataUrl, width, height, capturedAt }) =>
+      frames: frames.map(({ stepIndex, dataUrl, width, height, capturedAt }) =>
         ({ stepIndex, dataUrl, width, height, capturedAt })),
     };
     // 落盘由调用方完成，扩展这里只把载荷交出去：
@@ -392,7 +436,17 @@ async function toolRecordRun(args) {
   if (!steps?.length) return err(`Flow "${name}" has no steps`);
 
   const results = [];
+  // 协作式取消：withTimeout 只能 reject 外层 promise，被超时的任务本身无法取消
+  // （lib/timeout.js 明确声明的限制），回放循环会在后台继续跑，与后续排队到同一 tab 的
+  // 写操作并发踩踏。这里用同一份超时预算算出 deadline，留 2s 余量在超时前主动收口，
+  // 让"超时"变成一次明确的失败报告而不是无声的僵尸循环。
+  const budget = EXT_TOOL_TIMEOUTS.record_run ?? 300000;
+  const deadline = Date.now() + Math.max(budget - 2000, 1000);
   for (let i = 0; i < steps.length; i++) {
+    if (Date.now() > deadline) {
+      results.push(`step ${i + 1}/${steps.length} (${steps[i].tool}): aborted — replay budget ${budget}ms exhausted`);
+      return err(`Replay of "${name}" aborted at step ${i + 1}/${steps.length}: exceeded the ${budget}ms replay budget.\n${results.join('\n')}`);
+    }
     const step = steps[i];
     let outcome;
     try {
@@ -1015,42 +1069,17 @@ async function toolFind(args) {
 }
 
 // form_input / form_input_multi 的核心：在 ref 所属 frame 里找到元素并设置值。
-// 单个设置与批量共享同一段页面侧函数，返回 { success, fieldName } 或 { success:false, error }。
+// 单个设置与批量共享 content-scripts/form-value.js 的页面侧实现，
+// 返回 { success, fieldName } 或 { success:false, error }。
 async function setFieldValue(tabId, ref, value) {
   const parsed = parseRef(ref);
   if (!parsed) return { error: refNotFound(ref) };
   await ensureCs(tabId);
-  const res = await runInRefFrame(tabId, parsed, (ref, value) => {
-      const tree = globalThis.__accessibilityTree;
-      if (!tree) return {success:false,error:'Accessibility tree not available'};
-      const el = tree.getElementByRef(ref);
-      if (!el) return {success:false,error:'not-found'};
-      const tag = el.tagName.toLowerCase();
-      if (!['input','select','textarea'].includes(tag) && !el.isContentEditable)
-        return {success:false,error:`${el.tagName} is not a form control`};
-      // native setter for React compatibility
-      function setNative(el,val){
-        const proto = el instanceof HTMLTextAreaElement
-          ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        const desc = Object.getOwnPropertyDescriptor(proto,'value');
-        if (desc?.set) desc.set.call(el,val); else el.value=val;
-        el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:val}));
-        el.dispatchEvent(new Event('change',{bubbles:true}));
-      }
-      if (tag==='select'){
-        let found=false;
-        for(const o of el.options) if(o.value===String(value)||o.text===String(value)){el.value=o.value;found=true;break;}
-        if(!found) return {success:false,error:'Option not found'};
-        el.dispatchEvent(new Event('change',{bubbles:true}));
-      } else if (tag==='input'){
-        const t=el.type.toLowerCase();
-        if(t==='checkbox'||t==='radio'){el.checked=!!value;el.dispatchEvent(new Event('change',{bubbles:true}));}
-        else if(t==='file') return {success:false,error:'Use file_upload tool'};
-        else setNative(el,String(value));
-      } else if (tag==='textarea') setNative(el,String(value));
-      else { el.focus(); document.execCommand('selectAll',false,null); document.execCommand('insertText',false,String(value)); }
-      return {success:true,fieldName:el.name||el.id||ref};
-    }, [parsed.ref, value]);
+  const res = await runInRefFrame(tabId, parsed,
+    (r, v) => globalThis.__formValue
+      ? globalThis.__formValue.set(r, v)
+      : { success: false, error: 'Form value script not available' },
+    [parsed.ref, value]);
   if (!res) return { error: refNotFound(ref) };
   if (!res.success) return { error: res.error === 'not-found' ? refNotFound(ref) : (res.error||'Failed to set value') };
   return { fieldName: res.fieldName };
@@ -1640,8 +1669,11 @@ function mcpToPopup(result) {
 const QUEUED_ACTIONS = new Set(['left_click','right_click','double_click','triple_click',
   'type','key','scroll','scroll_to','left_click_drag','hover','click']);
 const QUEUED_TOOLS = new Set(['form_input', 'form_input_multi', 'navigate', 'file_upload', 'javascript_tool', 'tab_reload']);
-// 录制工具会话内保持状态，与其他写操作串行避免交叉；record_run 自身逐步分发到队列工具，不重复排队
-const QUEUED_RECORD_TOOLS = new Set(['record_start', 'record_stop']);
+// 录制工具会话内保持状态，与其他写操作串行避免交叉。
+// record_run 也必须整体入队：它的 replayStep 是直接函数调用 toolClick/toolFormInput，
+// 并不经过 handleMessage 里的 tabQueue.run 包装（旧注释声称"逐步分发到队列工具"与实现
+// 相反）。不整体排队的话，回放期间的点击/填表会与同 tab 上模型并发发起的写操作互相踩踏。
+const QUEUED_RECORD_TOOLS = new Set(['record_start', 'record_stop', 'record_run']);
 const STORAGE_WRITE_ACTIONS = new Set(['set', 'remove', 'clear']);
 
 function isQueuedCall(tool, args) {

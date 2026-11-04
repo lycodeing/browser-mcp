@@ -13,11 +13,18 @@ export function setExtensionWs(ws) {
   extensionWs = ws;
 }
 
+/** 当前扩展连接（可能为 null）；替换连接时用于终止旧 socket */
+export function getExtensionWs() {
+  return extensionWs;
+}
+
 export function clearExtensionWs(ws) {
   if (extensionWs !== ws) return;
   extensionWs = null;
   extensionInfo.version = null;
   extensionInfo.browserType = null;
+  // capabilities 一并复位，否则断连后 getExtensionInfo() 会返回上一个扩展的过期能力清单
+  extensionInfo.capabilities = [];
   for (const { reject, timer, tool } of pendingRequests.values()) {
     clearTimeout(timer);
     reject(new Error(`Extension disconnected (pending: ${tool})`));

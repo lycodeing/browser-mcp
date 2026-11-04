@@ -7,6 +7,7 @@ import express from 'express';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
@@ -568,11 +569,14 @@ async function applySaveTo(args, result) {
 const INLINE_IMAGE_MAX_BYTES = 1_000_000;
 const SPILL_DIR = path.join(os.tmpdir(), 'browser-mcp');
 const SPILL_MAX_AGE_MS = 60 * 60 * 1000;
+// relay 是长驻进程，只在启动时清一次的话，高频截图的会话会持续累积落盘图直到下次重启。
+// 改为周期扫描；扫描间隔远大于过期阈值，避免频繁 readdir 的无谓开销。
+const SPILL_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const MIME_EXT = { 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/png': 'png' };
 
 /**
- * 启动时清理 SPILL_DIR 里 mtime 超过 1 小时的落盘图片。
- * 纯节流性质：失败静默，不阻塞也不影响启动。
+ * 清理 SPILL_DIR 里 mtime 超过 1 小时的落盘图片。
+ * 纯节流性质：失败静默，不阻塞也不影响服务。
  */
 async function cleanupSpillFiles() {
   try {
@@ -588,6 +592,16 @@ async function cleanupSpillFiles() {
   } catch { /* 目录不存在等情况直接放过 */ }
 }
 
+/** 周期性清理；unref() 让定时器不阻止进程退出。重复调用不会叠加定时器。 */
+let spillCleanupTimer = null;
+export function startSpillCleanup() {
+  cleanupSpillFiles().catch(() => {});
+  if (spillCleanupTimer) return spillCleanupTimer;
+  spillCleanupTimer = setInterval(() => { cleanupSpillFiles().catch(() => {}); }, SPILL_CLEANUP_INTERVAL_MS);
+  spillCleanupTimer.unref?.();
+  return spillCleanupTimer;
+}
+
 async function spillLargeImages(result) {
   if (!result?.content) return result;
   for (let i = 0; i < result.content.length; i++) {
@@ -595,7 +609,10 @@ async function spillLargeImages(result) {
     if (c.type !== 'image' || !c.mimeType?.startsWith('image/')) continue;
     const bytes = Math.floor(c.data.length * 3 / 4);
     if (bytes <= INLINE_IMAGE_MAX_BYTES) continue;
-    const file = path.join(SPILL_DIR, `shot-${Date.now()}-${i}.${MIME_EXT[c.mimeType] || 'img'}`);
+    // 文件名带随机后缀：`i` 只是 content 数组下标，同一毫秒内的并发调用会撞名，
+    // 撞名后 saveBase64 互相覆盖，返回的路径指向另一张图。
+    const stamp = `${Date.now()}-${i}-${crypto.randomBytes(4).toString('hex')}`;
+    const file = path.join(SPILL_DIR, `shot-${stamp}.${MIME_EXT[c.mimeType] || 'img'}`);
     await saveBase64(file, c.data);
     result.content[i] = {
       type: 'text',
@@ -795,8 +812,9 @@ async function saveFlowFromResult(saveFlow, customSaveTo) {
 
 export function startMcpServer(port = 3000) {
   const app = express();
-  // 启动时异步清理过期的 spill 落盘图（超过 1 小时），失败不影响服务
-  cleanupSpillFiles().catch(() => {});
+  // 周期性清理过期的 spill 落盘图（超过 1 小时）。relay 是长驻进程，只在启动时清一次
+  // 会让高频截图的会话持续累积；失败不影响服务。
+  startSpillCleanup();
 
   // 扩展主动请求：popup 的录制面板不经 relay MCP，直接用 {id, method:'flow/*'} 消息
   // 找 relay 操作 flows 目录，由这里回执。返回形态与 flow/load 一致（裸数据本体），

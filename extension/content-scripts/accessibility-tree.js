@@ -55,10 +55,16 @@
 
   const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
 
+  // read_page 的输出是「一行一元素」的行式格式，下游 prefixTreeRefs（行首正则）、
+  // mergeFrameTrees（按整行边界截断计数）与模型解析都以此为前提。属性值里的换行会把
+  // 一行撕成多行，令 [fN.ref_M] 前缀与截断预算错位；未转义的双引号会提前闭合
+  // value="..." / "text" 字段。所以所有进入行内输出的属性值都必须过这里。
+  const attr = (s) => norm(s).replace(/"/g, '&quot;');
+
   function getLabel(el) {
     const label = el.getAttribute('aria-label') || el.getAttribute('title') ||
       el.getAttribute('placeholder') || el.getAttribute('alt');
-    return label ? label.trim().slice(0, 120) : '';
+    return label ? attr(label).slice(0, 120) : '';
   }
 
   function getOwnText(el) {
@@ -89,9 +95,17 @@
           ? interactive
           : interactive || (!absorbed && (explicitRole || STRUCTURAL.has(tag) || label || own));
         if (wanted) {
-          const text = label || (ABSORB_TAGS.has(tag) ? norm(el.innerText).slice(0, 120) : own);
+          // own 只取直接文本子节点（ABSORB 设计的前提：父节点文本已由 innerText
+          // 表达，子孙不再重复），这里只补引号转义，不能换成 textContent 全子树文本。
+          const text = label || (ABSORB_TAGS.has(tag) ? attr(el.innerText).slice(0, 120) : attr(own));
           const checked = (el.type === 'checkbox' || el.type === 'radio') ? ` checked=${el.checked}` : '';
-          const value = (tag === 'input' || tag === 'textarea') && el.value ? ` value="${el.value.slice(0, 60)}"` : '';
+          // 密码框只报告"有值"，绝不输出明文：用户在页面手输密码后调 read_page，
+          // 旧实现会把密码原文送进模型上下文与会话日志（recorder 侧早已 REDACTED，
+          // 同一产品内隐私口径必须一致）。
+          let value = '';
+          if ((tag === 'input' || tag === 'textarea') && el.value) {
+            value = el.type === 'password' ? ' value="••••"' : ` value="${attr(el.value).slice(0, 60)}"`;
+          }
           const disabled = el.disabled ? ' disabled' : '';
           line = `[${assignRef(el)}] ${getRole(el, tag)}${disabled}${checked}${value}${text ? ` "${text}"` : ''}`;
         }
