@@ -53,24 +53,31 @@
     return role != null && INTERACTIVE_ROLES.has(role);
   }
 
-  const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
-
+  // 文本工具来自 text-utils.js（注入顺序保证它先于本脚本执行）。万一缺失，退回仅折叠
+  // 空白的降级实现，保证 read_page 不因依赖缺失而整体不可用（只是不做零宽剔除/码点保护）。
+  const T = globalThis.__textUtils || {
+    normText: (s) => (s || '').replace(/\s+/g, ' ').trim(),
+    safeSlice: (s, n) => String(s || '').slice(0, n),
+    clipText: (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n),
+  };
+  // 归一（折叠空白 + 剔零宽/PUA + well-formed）后按码点安全截断
+  const clip = (s, max) => T.clipText(s, max);
   // read_page 的输出是「一行一元素」的行式格式，下游 prefixTreeRefs（行首正则）、
-  // mergeFrameTrees（按整行边界截断计数）与模型解析都以此为前提。属性值里的换行会把
-  // 一行撕成多行，令 [fN.ref_M] 前缀与截断预算错位；未转义的双引号会提前闭合
-  // value="..." / "text" 字段。所以所有进入行内输出的属性值都必须过这里。
-  const attr = (s) => norm(s).replace(/"/g, '&quot;');
+  // mergeFrameTrees（行边界截断计数）与模型解析都以此为前提：属性值/文本里的换行会把
+  // 一行撕成多行，未转义的双引号会提前闭合 value="..." / "text" 字段。clip 已折叠
+  // 换行，这里只需转义引号——所有进入引号字段的内容统一在构造行时过这一道。
+  const esc = (s) => String(s ?? '').replace(/"/g, '&quot;');
 
   function getLabel(el) {
     const label = el.getAttribute('aria-label') || el.getAttribute('title') ||
       el.getAttribute('placeholder') || el.getAttribute('alt');
-    return label ? attr(label).slice(0, 120) : '';
+    return label ? clip(label, 120) : '';
   }
 
   function getOwnText(el) {
     let s = '';
     for (const n of el.childNodes) if (n.nodeType === 3) s += n.nodeValue + ' ';
-    return norm(s).slice(0, 120);
+    return clip(s, 120);
   }
 
   function walk(el, level, domDepth, ctx, absorbed) {
@@ -95,19 +102,21 @@
           ? interactive
           : interactive || (!absorbed && (explicitRole || STRUCTURAL.has(tag) || label || own));
         if (wanted) {
-          // own 只取直接文本子节点（ABSORB 设计的前提：父节点文本已由 innerText
-          // 表达，子孙不再重复），这里只补引号转义，不能换成 textContent 全子树文本。
-          const text = label || (ABSORB_TAGS.has(tag) ? attr(el.innerText).slice(0, 120) : attr(own));
+          // 文本三选一：显式 label > ABSORB 标签的 innerText > 自身文本子节点。
+          // own 只取直接文本子节点（ABSORB 设计前提：父节点文本已由 innerText 表达，
+          // 子孙不再重复），不能换成 textContent 全子树文本。三者都已 clip（归一+码点截断）。
+          const rawText = label || (ABSORB_TAGS.has(tag) ? clip(el.innerText, 120) : own);
           const checked = (el.type === 'checkbox' || el.type === 'radio') ? ` checked=${el.checked}` : '';
           // 密码框只报告"有值"，绝不输出明文：用户在页面手输密码后调 read_page，
           // 旧实现会把密码原文送进模型上下文与会话日志（recorder 侧早已 REDACTED，
           // 同一产品内隐私口径必须一致）。
           let value = '';
           if ((tag === 'input' || tag === 'textarea') && el.value) {
-            value = el.type === 'password' ? ' value="••••"' : ` value="${attr(el.value).slice(0, 60)}"`;
+            value = el.type === 'password' ? ' value="••••"' : ` value="${esc(clip(el.value, 60))}"`;
           }
           const disabled = el.disabled ? ' disabled' : '';
-          line = `[${assignRef(el)}] ${getRole(el, tag)}${disabled}${checked}${value}${text ? ` "${text}"` : ''}`;
+          // 引号字段统一在构造行时转义一次，避免 rawText 里含 " 提前闭合
+          line = `[${assignRef(el)}] ${getRole(el, tag)}${disabled}${checked}${value}${rawText ? ` "${esc(rawText)}"` : ''}`;
         }
       }
     }

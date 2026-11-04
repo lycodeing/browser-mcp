@@ -3,6 +3,7 @@
 // maxChars 对全部 frame 合计、整行边界截断、被挤掉的 frame 以 omitted 行提示。
 
 import { MAX_MERGED_FRAMES } from './frames.js';
+import { wellFormed } from './text.js';
 
 function byFrameId(a, b) {
   if (a.frameId === 0) return -1;
@@ -29,8 +30,8 @@ export function mergeFrameTexts(results, maxChars = 50000) {
     if (!isMain && considered >= MAX_MERGED_FRAMES) { omitted.push(`f${r.frameId}`); truncated = true; continue; }
     if (!isMain) considered++;
 
-    const header = isMain ? [] : ['', `Frame f${r.frameId} (${r.url || 'unknown'}):`];
-    const lines = [...(isMain ? [`Title: ${r.title || 'N/A'}`, `URL: ${r.url || 'N/A'}`, ''] : []), ...r.content.split('\n')];
+    const header = isMain ? [] : ['', `Frame f${r.frameId} (${wellFormed(r.url) || 'unknown'}):`];
+    const lines = [...(isMain ? [`Title: ${wellFormed(r.title) || 'N/A'}`, `URL: ${wellFormed(r.url) || 'N/A'}`, ''] : []), ...r.content.split('\n')];
     const headerCost = header.reduce((n, l) => n + l.length + 1, 0);
     const taken = [];
     let cost = headerCost;
@@ -56,7 +57,7 @@ export function mergeFrameTexts(results, maxChars = 50000) {
 
 /** 单 frame 输出（现状格式），尾部带来源标识 */
 export function formatSingleFrameText(res) {
-  const head = `Title: ${res.title || 'N/A'}\nURL: ${res.url || 'N/A'}\n\n`;
+  const head = `Title: ${wellFormed(res.title) || 'N/A'}\nURL: ${wellFormed(res.url) || 'N/A'}\n\n`;
   const tail = res.frameId ? `\n(frame f${res.frameId})` : '';
   return { text: `${head}${res.content || '(no text content)'}${tail}`, empty: !res.content };
 }

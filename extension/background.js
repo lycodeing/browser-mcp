@@ -17,6 +17,7 @@ import { createComputerTools } from './tools/computer-tools.js';
 import {
   parseRef, formatRef, mergeFrameTrees, mergeFindResults, formatFindLines, resolveFrameOffset, toTopPoint,
 } from './lib/frames.js';
+import { safeSlice, wellFormed, clipUrl } from './lib/text.js';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 const RELAY_URL = 'ws://127.0.0.1:16789';
@@ -147,9 +148,10 @@ async function ensureCs(tabId) {
   await getTab(tabId); // 不存在的 tabId 提前失败并附标签列表，而不是注入报无上下文的错
   await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
-    files: ['content-scripts/accessibility-tree.js', 'content-scripts/page-bridge.js',
-            'content-scripts/frame-link.js', 'content-scripts/form-value.js',
-            'content-scripts/recorder.js'],
+    // text-utils 必须排第一：其余 content script 的文本归一与截断都依赖 __textUtils
+    files: ['content-scripts/text-utils.js', 'content-scripts/accessibility-tree.js',
+            'content-scripts/page-bridge.js', 'content-scripts/frame-link.js',
+            'content-scripts/form-value.js', 'content-scripts/recorder.js'],
   });
 }
 
@@ -303,9 +305,9 @@ async function reinjectRecorder(tabId, frameId) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
-      files: ['content-scripts/accessibility-tree.js', 'content-scripts/page-bridge.js',
-              'content-scripts/frame-link.js', 'content-scripts/form-value.js',
-              'content-scripts/recorder.js'],
+      files: ['content-scripts/text-utils.js', 'content-scripts/accessibility-tree.js',
+              'content-scripts/page-bridge.js', 'content-scripts/frame-link.js',
+              'content-scripts/form-value.js', 'content-scripts/recorder.js'],
     });
     await activateRecorderFrames(tabId, [frameId]);
   } catch { /* 受限页面（chrome:// 等）或 frame 已销毁，忽略 */ }
@@ -510,7 +512,7 @@ function describeTarget(target) {
   if (target.tag) parts.push(`tag=${target.tag}`);
   if (target.cssPath) parts.push(`css=${target.cssPath}`);
   if (target.frameId) parts.push(`frame=f${target.frameId}`);
-  return parts.join(' ') || JSON.stringify(target).slice(0, 120);
+  return parts.join(' ') || safeSlice(JSON.stringify(target), 120);
 }
 
 // target 多路兜底定位：text → aria/placeholder → role+tag → cssPath。
@@ -595,12 +597,21 @@ async function findByAria(tabId, target, prefFrame) {
   const results = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     func: (a, cap) => {
-      const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+      // 归一口径必须与录制侧（recorder.js 的 clip = __textUtils.normText + safeSlice）
+      // 完全一致：剔零宽字符/PUA、折叠空白、码点安全截断。旧的仅折叠空白实现会让
+      // 含零宽字符的 aria-label（公众号、防复制站点常见）在回放时比不上。
+      const T = globalThis.__textUtils;
+      const clip = (s, n) => T
+        ? T.safeSlice(T.normText(s), n)
+        : (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
       const matches = (el) => {
-        if (a.ariaLabel && norm(el.getAttribute('aria-label') || el.getAttribute('title')).slice(0, cap) !== a.ariaLabel) return false;
-        if (a.placeholder && norm(el.getAttribute('placeholder')).slice(0, cap) !== a.placeholder) return false;
+        if (a.ariaLabel && clip(el.getAttribute('aria-label') || el.getAttribute('title'), cap) !== a.ariaLabel) return false;
+        if (a.placeholder && clip(el.getAttribute('placeholder'), cap) !== a.placeholder) return false;
         const role = el.getAttribute('role') || el.tagName.toLowerCase();
-        if (a.role && norm(role) !== a.role) return false;
+        if (a.role) {
+          const normRole = T ? T.normText(role) : role.trim();
+          if (normRole !== a.role) return false;
+        }
         if (a.tag && el.tagName.toLowerCase() !== a.tag) return false;
         return true;
       };
@@ -969,6 +980,18 @@ async function computerDispatch(args, tabId, action) {
       const rawKey = parts[parts.length-1];
       const key = KEY_MAP[rawKey.toLowerCase()]||rawKey;
       const mods = parseMods(parts.slice(0,-1).join('+'));
+      // 单个非 ASCII 字符（中文、emoji 等）没有虚拟键码，dispatchKeyEvent 只带 key
+      // 不带 text 时不会产生字符输入——旧实现却返回 "Key: 中" 的成功文案，静默无效。
+      // 无修饰键时改走 Input.insertText（与 type action 同一 CJK 安全通道）；
+      // 带修饰键（如 ctrl+中）语义不明，直接报错让调用方改用正确写法。
+      const isSingleNonAscii = [...key].length === 1 && key.codePointAt(0) > 0x7f;
+      if (isSingleNonAscii) {
+        if (mods) return err(`key "${args.text}": a modifier cannot combine with the non-ASCII character "${key}". Use action:"type" with text:"${key}" instead.`);
+        for (let i=0;i<repeat;i++) {
+          await chrome.debugger.sendCommand({tabId},'Input.insertText',{ text: key });
+        }
+        return ok([{type:'text',text:`Inserted "${key}"${repeat>1?` x${repeat}`:''} (non-ASCII key routed through insertText)`}]);
+      }
       const vk = VK[key]||null;
       const kd = {type:'keyDown',key,modifiers:mods,...vk&&{windowsVirtualKeyCode:vk,nativeVirtualKeyCode:vk}};
       const ku = {...kd,type:'keyUp'};
@@ -1463,7 +1486,7 @@ const PAGE_VITALS_EXPR = `(async () => {
   const res = performance.getEntriesByType('resource');
   out.resources = { count: res.length, transferKB: Math.round(res.reduce((s, r) => s + (r.transferSize || 0), 0) / 1024),
     slowest: res.slice().sort((a, b) => b.duration - a.duration).slice(0, 5)
-      .map(r => ({ url: r.name.slice(0, 120), ms: Math.round(r.duration) })) };
+      .map(r => ({ url: clipUrl(r.name, 120), ms: Math.round(r.duration) })) };
   out.domNodes = document.getElementsByTagName('*').length;
   return JSON.stringify(out);
 })()`;
@@ -1488,7 +1511,7 @@ async function perfMetrics(tabId) {
 
   const lines = [
     'Core Web Vitals (current page lifetime; INP is the worst observed interaction, approximate)',
-    `  LCP: ${v.lcp ? `${v.lcp.time} ms (${v.lcp.el || 'unknown'}, size ${v.lcp.size}${v.lcp.url ? `, ${v.lcp.url.slice(0, 80)}` : ''})` : 'not observed'}`,
+    `  LCP: ${v.lcp ? `${v.lcp.time} ms (${v.lcp.el || 'unknown'}, size ${v.lcp.size}${v.lcp.url ? `, ${clipUrl(v.lcp.url, 80)}` : ''})` : 'not observed'}`,
     `  CLS: ${v.cls}`,
     `  INP: ${v.inp != null ? `${v.inp} ms` : 'no interactions yet'}`,
     `  FCP: ${v.fcp != null ? `${v.fcp} ms` : 'n/a'}`,
@@ -1565,7 +1588,7 @@ function analyzeTrace(events, truncated) {
     'Heaviest script calls:',
     ...topScripts.map(({ e }) => {
       const d = e.args?.data || {};
-      const where = d.url ? `${d.url.slice(0, 90)}${d.lineNumber != null ? `:${d.lineNumber}` : ''}` : (d.functionName || '(anonymous)');
+      const where = d.url ? `${clipUrl(d.url, 90)}${d.lineNumber != null ? `:${d.lineNumber}` : ''}` : (d.functionName || '(anonymous)');
       return `  ${f(e.dur)}  ${e.name}  ${where}`;
     }),
   ];

@@ -39,7 +39,19 @@
   }
 
   function normText(s) {
-    return (s || '').replace(/\s+/g, ' ').trim();
+    // 用页面侧共享的归一（剔零宽字符/PUA + 折叠空白 + well-formed），口径必须与
+    // page-bridge.js 的 searchElements 完全一致：回放时 background.js 拿录制存的
+    // target.text 与搜索结果 it.text 做全等比较，归一规则不同则长文本永远比不上。
+    return globalThis.__textUtils
+      ? globalThis.__textUtils.normText(s)
+      : (s || '').replace(/\s+/g, ' ').trim();
+  }
+
+  // 码点安全截断，与 lib/text.js 的 safeSlice 等价
+  function clip(s, max) {
+    return globalThis.__textUtils
+      ? globalThis.__textUtils.safeSlice(normText(s), max)
+      : normText(s).slice(0, max);
   }
 
   // 从 tag 推断语义 role，与 accessibility-tree 的映射保持一致方向
@@ -103,14 +115,16 @@
     const tag = el.tagName.toLowerCase();
     const desc = { tag };
 
-    const text = normText(el.innerText || el.textContent);
-    if (text) desc.text = text.slice(0, TARGET_TEXT_CAP);
+    // clip = normText（与 page-bridge 同口径归一）+ 码点安全截断。emoji/CJK 扩展 B
+    // 字符落在截断点时不留半个代理对，否则序列化进 flows JSON 会变 U+FFFD。
+    const text = clip(el.innerText || el.textContent, TARGET_TEXT_CAP);
+    if (text) desc.text = text;
 
-    const aria = normText(el.getAttribute('aria-label') || el.getAttribute('title'));
-    if (aria) desc.ariaLabel = aria.slice(0, TARGET_TEXT_CAP);
+    const aria = clip(el.getAttribute('aria-label') || el.getAttribute('title'), TARGET_TEXT_CAP);
+    if (aria) desc.ariaLabel = aria;
 
-    const ph = normText(el.getAttribute('placeholder'));
-    if (ph) desc.placeholder = ph.slice(0, TARGET_TEXT_CAP);
+    const ph = clip(el.getAttribute('placeholder'), TARGET_TEXT_CAP);
+    if (ph) desc.placeholder = ph;
 
     const explicitRole = el.getAttribute('role');
     if (explicitRole) desc.role = normText(explicitRole);

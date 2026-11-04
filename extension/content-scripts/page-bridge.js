@@ -9,9 +9,19 @@
   // 两侧截断长度不同会让长 label 的定位失败。改这里要同步改 recorder.js。
   const SEARCH_TEXT_CAP = 100;
 
+  // 文本工具来自 text-utils.js（注入顺序保证它先于本脚本）。缺失时退回仅折叠空白的
+  // 降级实现：get_page_text / find 仍可用，只是不做零宽剔除与码点保护。
+  const T = globalThis.__textUtils || {
+    normText: (s) => (s || '').replace(/\s+/g, ' ').trim(),
+    safeSlice: (s, n) => String(s || '').slice(0, n),
+    clipText: (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n),
+  };
+
   function getPageText(maxChars = 50000) {
     const url = location.href;
     const title = document.title;
+    // 保留段落换行的归一：中文正文的分段全靠 \n，折叠成空格会变一整坨单行
+    const keepLines = T.normTextKeepLines || T.normText;
 
     // Try article/main content first
     const candidates = ['article', 'main', '[role="main"]', '.article-body',
@@ -22,29 +32,36 @@
     for (const sel of candidates) {
       const el = document.querySelector(sel);
       if (el) {
-        const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        const text = keepLines(el.innerText || el.textContent || '');
         if (text.length > 200) { content = text; sourceEl = sel; break; }
       }
     }
 
     if (!content) {
-      content = (document.body?.innerText || document.body?.textContent || '').replace(/\s+/g, ' ').trim();
+      content = keepLines(document.body?.innerText || document.body?.textContent || '');
     }
 
-    if (content.length > maxChars) content = content.slice(0, maxChars);
+    // 码点安全截断：maxChars 落在 emoji/CJK 扩展 B 代理对中间时回退一位，
+    // 不留半个字符（旧 slice(0, maxChars) 会切出 U+FFFD 污染输出）
+    content = T.safeSlice(content, maxChars);
     return { url, title, sourceElement: sourceEl, content };
   }
 
   function searchElements(query, maxResults = 20) {
     if (!query) return [];
-    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    // find 的文本匹配：查询词与页面文本都必须过同一套归一（剔零宽字符/PUA、折叠空白、
+    // toLowerCase），否则公众号、防复制站点在字间插的零宽字符会让 includes 匹配失败——
+    // 模型看到的可视文本是「立即购买」，页面里实际是「立\u200B即\u200B购\u200B买」，
+    // 归一前搜不到，归一后命中。这是中文场景 find 假阴性的主要来源。
+    const norm = (s) => T.normText(s).toLowerCase();
+    const terms = norm(query).split(/\s+/).filter(Boolean);
 
     function score(el) {
       const texts = [
         el.innerText, el.textContent, el.getAttribute('aria-label'),
         el.getAttribute('title'), el.getAttribute('placeholder'),
         el.getAttribute('alt'), el.getAttribute('value'),
-      ].map(t => (t || '').toLowerCase());
+      ].map(norm);
       const combined = texts.join(' ');
       let s = 0;
       for (const term of terms) {
@@ -85,7 +102,7 @@
         results.push({
           ref,
           role: el.getAttribute('role') || el.tagName.toLowerCase(),
-          text: ((el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim()).slice(0, SEARCH_TEXT_CAP),
+          text: T.clipText(el.innerText || el.textContent || el.getAttribute('aria-label') || '', SEARCH_TEXT_CAP),
           score: s,
           element: el,
         });

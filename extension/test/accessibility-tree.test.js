@@ -13,6 +13,12 @@ const SRC = readFileSync(
   path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'content-scripts', 'accessibility-tree.js'),
   'utf8',
 );
+// text-utils.js 必须先于 accessibility-tree.js 注入（与 background.js 的 ensureCs 顺序一致），
+// 否则 a11y 树会走降级分支，零宽剔除/码点截断路径得不到覆盖。
+const TEXT_UTILS_SRC = readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'content-scripts', 'text-utils.js'),
+  'utf8',
+);
 
 // ── 最小 DOM mock ─────────────────────────────────────────────────────────────
 
@@ -51,7 +57,7 @@ class MockElement {
 
 const HIDDEN = { width: 0, height: 0 };
 
-function loadTree({ body } = {}) {
+function loadTree({ body, withTextUtils = true } = {}) {
   const doc = {
     body: body ?? new MockElement('body'),
     documentElement: new MockElement('html'),
@@ -63,18 +69,24 @@ function loadTree({ body } = {}) {
     opacity: el._style.opacity ?? '1',
   });
   const sandbox = {};
+  // 先求值 text-utils.js，把 __textUtils 装进同一个 sandbox（模拟真实注入顺序）。
+  // withTextUtils:false 用于验证依赖缺失时的降级分支仍可用。
+  if (withTextUtils) {
+    // eslint-disable-next-line no-new-func
+    new Function('globalThis', TEXT_UTILS_SRC)(sandbox);
+  }
   // eslint-disable-next-line no-new-func
   const factory = new Function('globalThis', 'document', 'getComputedStyle', 'WeakRef',
     SRC + '\n;return globalThis.__accessibilityTree;');
   const tree = factory(sandbox, doc, getComputedStyle, WeakRef);
-  return { tree, doc };
+  return { tree, doc, sandbox };
 }
 
 // 每个用例独立的 IIFE 实例（ref 计数器与 refMap 是模块级状态）
-function fresh(bodyKids = []) {
+function fresh(bodyKids = [], opts = {}) {
   const body = new MockElement('body');
   body.add(...bodyKids);
-  return loadTree({ body });
+  return loadTree({ body, ...opts });
 }
 
 // ── 行式结构与 ref ────────────────────────────────────────────────────────────
@@ -284,3 +296,52 @@ test('getElementCoordinates 返回中心点整数坐标；零尺寸返回 null',
   // 零尺寸元素不进树、拿不到 ref；直接给一个不存在的 ref 应返回 null
   assert.equal(t2.getElementCoordinates('ref_1'), null);
 });
+
+// ── Unicode 与零宽字符（C1/C2，经 __textUtils）────────────────────────────────
+
+test('零宽字符被剔除：防复制站点的可视文本不再带隐形字符', () => {
+  // 公众号/防复制站点在每个字之间插零宽空格，肉眼是「立即购买」，DOM 里是带 200B 的串
+  const btn = new MockElement('button', { text: '立\u200B即\u200C购\u200D买\uFEFF' });
+  const { tree } = fresh([btn]);
+  const out = tree.generate().tree;
+  assert.equal(out, '[ref_1] button "立即购买"');
+  assert.ok(!out.includes('\u200B') && !out.includes('\uFEFF'), '零宽字符不应进输出');
+});
+
+test('私用区图标字形（iconfont）被剔除', () => {
+  const btn = new MockElement('button', { text: '\uE001搜索\uE002' });
+  const { tree } = fresh([btn]);
+  assert.equal(tree.generate().tree, '[ref_1] button "搜索"');
+});
+
+test('输出恒为 well-formed：孤立代理被修掉而非直接进 JSON', () => {
+  const btn = new MockElement('button', { text: '确定\uD800按钮' });
+  const { tree } = fresh([btn]);
+  const out = tree.generate().tree;
+  assert.equal(out, out.toWellFormed(), '输出必须 well-formed，否则 relay 侧序列化会失败');
+  assert.ok(!out.includes('\uD800'), '孤立高代理不应原样保留');
+});
+
+test('emoji 落在截断点时不被劈成半个代理对', () => {
+  // 120 上限：前面 119 个汉字 + emoji，emoji 的高代理正好落在第 120 个 code unit
+  const btn = new MockElement('button', { text: '汉'.repeat(119) + '😀尾部' });
+  const { tree } = fresh([btn]);
+  const out = tree.generate().tree;
+  const quoted = out.slice(out.indexOf('"') + 1, out.lastIndexOf('"'));
+  assert.equal(quoted, quoted.toWellFormed(), '截断后的文本仍须 well-formed');
+  assert.ok(!/[\uD800-\uDBFF]$/.test(quoted), '末尾不应留下半个高代理');
+});
+
+test('__textUtils 缺失时降级分支仍可用（只折叠空白，不崩）', () => {
+  const btn = new MockElement('button', { text: '  多个   空白  ' });
+  const { tree } = fresh([btn], { withTextUtils: false });
+  const out = tree.generate().tree;
+  assert.equal(out, '[ref_1] button "多个 空白"');
+});
+
+test('全角空格被折叠（\\s 覆盖 U+3000）', () => {
+  const btn = new MockElement('button', { text: '中\u3000文' });
+  const { tree } = fresh([btn]);
+  assert.equal(tree.generate().tree, '[ref_1] button "中 文"');
+});
+

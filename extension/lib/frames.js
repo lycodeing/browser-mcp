@@ -1,6 +1,8 @@
 // 多 frame 页面的纯逻辑：ref 解析与加前缀、树合并、find 结果合并、坐标偏移。
 // 主 frame 的 ref 保持 ref_N，子 frame 为 f<frameId>.ref_N（每个 frame 的计数器各自从 1 开始）。
 
+import { wellFormed } from './text.js';
+
 const REF_AT_LINE_START = /^(\s*)\[(ref_\d+)\]/gm;
 
 export function parseRef(input) {
@@ -28,8 +30,9 @@ function byFrameId(a, b) {
 function frameHeader(r) {
   const parts = [`frame f${r.frameId}`];
   if (Number.isInteger(r.depth)) parts.push(`depth ${r.depth}`);
-  if (r.name) parts.push(`name="${r.name}"`);
-  if (r.url) parts.push(r.url);
+  // name/url 来自 CDP，可能带孤立代理；输出前 well-formed 以免污染整棵树文本
+  if (r.name) parts.push(`name="${wellFormed(r.name)}"`);
+  if (r.url) parts.push(wellFormed(r.url));
   return `── ${parts.join(' · ')} ──`;
 }
 
