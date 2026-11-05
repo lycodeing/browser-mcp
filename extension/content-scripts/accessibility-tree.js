@@ -7,6 +7,9 @@
   const refMap = new Map();   // ref -> element
   const elemMap = new WeakMap(); // element -> ref
   let refCounter = 0;
+  // S18：上一轮快照出现过的 ref 集合，用于标记本轮新出现的元素（* 前缀）。
+  // null 表示还没有基准快照（首轮不标任何元素）。
+  let lastSnapshotRefs = null;
 
   function assignRef(el) {
     if (elemMap.has(el)) return elemMap.get(el);
@@ -93,6 +96,35 @@
     return false;
   }
 
+  // ── 复合控件的值域内联（S17）──────────────────────────────────────────────────
+  // 把「要填什么才算对」直接写进元素行，省掉一次试错调用（参考 browser-use 的
+  // slider min/max/current 与 select 前 N 个 option 内联）。只输出紧凑摘要：
+  //   select → options=12 [北京, 上海, 广州, …]
+  //   range/number → min=0 max=100 step=5 value=20
+  // 文本输入框不输出这些（对它们无意义），避免每行都变长。
+  const SELECT_PREVIEW = 4;
+  function valueDomain(el, tag) {
+    if (tag === 'select') {
+      const opts = Array.from(el.options || []);
+      if (!opts.length) return '';
+      const preview = opts.slice(0, SELECT_PREVIEW)
+        .map((o) => clip(o.text || o.value, 24))
+        .filter(Boolean)
+        .join(', ');
+      const more = opts.length > SELECT_PREVIEW ? ', …' : '';
+      return ` options=${opts.length} [${preview}${more}]`;
+    }
+    const type = (el.type || '').toLowerCase();
+    if (tag === 'input' && (type === 'range' || type === 'number')) {
+      const parts = [];
+      if (el.min !== '' && el.min != null) parts.push(`min=${el.min}`);
+      if (el.max !== '' && el.max != null) parts.push(`max=${el.max}`);
+      if (el.step !== '' && el.step != null && el.step !== '1') parts.push(`step=${el.step}`);
+      return parts.length ? ` ${parts.join(' ')}` : '';
+    }
+    return '';
+  }
+
   function walk(el, level, domDepth, ctx, absorbed) {
     if (ctx.full || !el || el.nodeType !== 1 || domDepth > MAX_DOM_DEPTH) return;
     const tag = el.tagName.toLowerCase();
@@ -146,8 +178,19 @@
             value = el.type === 'password' ? ' value="••••"' : ` value="${esc(clip(el.value, 60))}"`;
           }
           const disabled = el.disabled ? ' disabled' : '';
+          // 值域内联（S17）：select 的选项数/前几项、range/number 的 min/max/step
+          const domain = valueDomain(el, tag);
           // 引号字段统一在构造行时转义一次，避免 rawText 里含 " 提前闭合
-          line = `[${assignRef(el)}] ${getRole(el, tag)}${disabled}${checked}${value}${rawText ? ` "${esc(rawText)}"` : ''}`;
+          // S18：本轮新出现的元素加 * 前缀。只有存在上一轮基准时才标（首轮全是"新"没意义），
+// 但**首轮也要记录基准**——否则第二轮的空基准会把所有老元素误标为新。
+          const ref = assignRef(el);
+          let marker = '';
+          if (ctx.previousRefs && !ctx.previousRefs.has(ref)) {
+            marker = '* ';
+            ctx.newRefCount = (ctx.newRefCount || 0) + 1;
+          }
+          ctx.currentRefs.add(ref);
+          line = `${marker}[${ref}] ${getRole(el, tag)}${disabled}${checked}${value}${domain}${rawText ? ` "${esc(rawText)}"` : ''}`;
         }
         if (absorbSubtree) absorbed = true;
       }
@@ -194,7 +237,13 @@
     generate(filter = 'all', maxDepth = 15, maxChars = 50000, refId = null) {
       const root = refId ? this.getElementByRef(refId) : document.body;
       if (refId && !root) return { tree: `[Error] Element not found: ${refId}`, elementCount: 0 };
-      const ctx = { filter, maxLevel: maxDepth, maxChars, lines: [], chars: 0, full: false };
+      // S18：与上一轮快照对比，标记本轮新出现的元素（* 前缀）。模型据此看出
+      // "我刚点完之后页面多出了什么"（弹层、Toast、动态列表项），比反复整页重读省得多。
+      // 参考 browser-use 的「新出现元素加 *」。只在与上一轮有交集时标记，首轮不标。
+      const ctx = {
+        filter, maxLevel: maxDepth, maxChars, lines: [], chars: 0, full: false,
+        previousRefs: lastSnapshotRefs, currentRefs: new Set(),
+      };
       walk(root || document.body, 0, 0, ctx, false);
       let tree = ctx.lines.join('\n');
       let elementCount = ctx.lines.length;
@@ -207,7 +256,10 @@
         elementCount = tree ? tree.split('\n').length : 0;
         ctx.full = true;
       }
-      return { tree, elementCount, truncated: ctx.full };
+      // 本轮快照成为下一轮的对比基准
+      lastSnapshotRefs = ctx.currentRefs;
+      const newCount = ctx.newRefCount || 0;
+      return { tree, elementCount, truncated: ctx.full, newElements: newCount };
     },
 
     getElementByRef(ref) {
@@ -216,7 +268,25 @@
       const el = wr.deref();
       // 元素已被 GC 回收，清理死引用
       if (!el) { refMap.delete(ref); return null; }
+      // 元素仍在内存但已脱离文档（SPA 组件卸载、导航后旧树残留）：对自动化无意义，
+      // 顺手清理以免 refMap 长期积累无效项
+      if (el.isConnected === false) { refMap.delete(ref); elemMap.delete(el); return null; }
       return el;
+    },
+
+    /**
+     * 解释一个 ref 为什么失效（S1）。调用方据此给出可操作的错误文案，
+     * 而不是笼统的 "Element not found"——模型需要知道该重读快照还是重试。
+     * 参考 nanobrowser 的「失效带原因」（document/frame-detached/debugger-detached）。
+     * 返回 null 表示 ref 当前有效。
+     */
+    explainRefFailure(ref) {
+      const wr = refMap.get(ref);
+      if (!wr) return 'never-assigned';   // ref 格式对但本会话从未分配过（多为上层缓存陈旧）
+      const el = wr.deref();
+      if (!el) return 'gc-collected';      // 元素已被回收
+      if (el.isConnected === false) return 'detached'; // 元素已脱离文档（导航/组件卸载）
+      return null;
     },
 
     getElementCoordinates(ref, { scrollIntoView = false } = {}) {

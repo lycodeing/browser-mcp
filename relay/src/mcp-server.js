@@ -361,6 +361,7 @@ const SCHEMAS = {
     name: z.string().min(1).describe('Name of the saved flow to replay'),
     strict: bool().optional().default(true).describe('Stop at the first failing step. Default true; false skips failures and continues'),
     stepDelayMs: num(z.number().min(0).max(5000)).optional().default(300).describe('Delay between steps in milliseconds. Default 300, max 5000'),
+    variables: z.record(z.string()).optional().describe('Values for {{placeholder}} slots recorded in the flow (e.g. {"password":"…"}). Secrets stay out of the saved flow and are injected only at replay time'),
   },
   record_delete: {
     name: z.string().min(1).describe('Name of the flow to delete'),
@@ -478,11 +479,22 @@ const SHAPE_REFINEMENTS = {
     : 'Provide ref (preferred, from read_page or find) or coordinate [x, y]'),
 };
 
+// MCP 握手时下发给客户端的服务级指引（S13）。BrowserMCP 的 instructions 只有三行却
+// 覆盖了最影响成功率的三个习惯，本实现对齐同一思路：
+//   1) 能批量就批量——可预测的多步动作放一次调用，减少往返
+//   2) 先读页面再动作——read_page(filter:"interactive") 或 find 拿 ref，ref 比坐标稳
+//   3) 导航后必须重读——旧 ref 会定向失效（S1 会给原因），不是重试就能好
+const SERVER_INSTRUCTIONS = [
+  'Batch predictable actions: put every step you can foresee into one call (form_input_multi, or computer/screenshot sequences) to cut round trips.',
+  'Read before acting: use read_page with filter:"interactive" or find to get element refs; refs are more reliable than coordinates and survive re-renders better.',
+  'After any navigation or reload, re-run read_page/find: previous refs are invalidated and the error message tells you why.',
+].join('\n');
+
 export function buildMcpServer() {
-  const server = new McpServer({
-    name: 'browser-mcp',
-    version: RELAY_VERSION,
-  });
+  const server = new McpServer(
+    { name: 'browser-mcp', version: RELAY_VERSION },
+    { instructions: SERVER_INSTRUCTIONS },
+  );
 
   for (const [name, schema] of Object.entries(SCHEMAS)) {
     const refine = SHAPE_REFINEMENTS[name];

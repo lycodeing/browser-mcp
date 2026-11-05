@@ -146,12 +146,22 @@
     const tag = el.tagName.toLowerCase();
 
     if (e.type === 'input' || e.type === 'change') {
-      const value = el.type === 'password' ? '<REDACTED>'
+      // 密码字段记占位符而非明文：值不进 flows JSON、不进 GIF、不进模型上下文。
+      // 回放时由调用方通过 record_run 的 variables 注入实值（S16，参考 Stagehand 的
+      // %variableName% 机制）。旧流程里的 '<REDACTED>' 仍被 record_run 识别为同一语义，
+      // 保持向后兼容。
+      const isPassword = el.type === 'password';
+      const value = isPassword ? '{{password}}'
         : String(el.value != null ? el.value : '');
       const label = target.placeholder || target.ariaLabel || target.text || tag;
       return {
         type: 'input',
-        step: { tool: 'form_input', args: { target, value }, note: `填写「${label}」`, ts },
+        step: {
+          tool: 'form_input',
+          args: { target, value },
+          note: `填写「${label}」${isPassword ? '（密码，回放时注入）' : ''}`,
+          ts,
+        },
       };
     }
 

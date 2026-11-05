@@ -9,6 +9,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { prefixTreeRefs } from '../lib/frames.js';
+
 const SRC = readFileSync(
   path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'content-scripts', 'accessibility-tree.js'),
   'utf8',
@@ -124,7 +126,10 @@ test('同一元素重复 generate 复用同一 ref（find→click 链路依赖�
   const { tree } = fresh([btn]);
   const first = tree.generate().tree;
   const second = tree.generate().tree;
+  // ref 必须稳定；第二轮起新元素标记（*）不会出现在同一个元素上——
+  // 第一轮就是基准，第二轮该元素已在基准里，故两轮文本一致
   assert.equal(first, second);
+  assert.ok(!first.startsWith('*'), '首轮不应标新元素（没有对比基准）');
   assert.equal(tree.getOrAssignRef(btn), 'ref_1');
 });
 
@@ -448,3 +453,121 @@ test('无文本且无子元素的容器行为不变（降噪不制造空行）',
   assert.equal(out, '[ref_1] group\n[ref_2] button "ok"');
 });
 
+// ── ref 失效原因（S1）──────────────────────────────────────────────────────────
+
+test('explainRefFailure：有效 ref 返回 null', () => {
+  const btn = new MockElement('button', { text: 'ok' });
+  const { tree } = fresh([btn]);
+  tree.generate();
+  assert.equal(tree.explainRefFailure('ref_1'), null, '有效 ref 不应报失效原因');
+});
+
+test('explainRefFailure：从未分配的 ref 报 never-assigned', () => {
+  const { tree } = fresh([new MockElement('button', { text: 'ok' })]);
+  tree.generate();
+  assert.equal(tree.explainRefFailure('ref_999'), 'never-assigned',
+    '跨导航后旧快照的 ref 属此类——模型应重读快照');
+});
+
+test('explainRefFailure：元素脱离文档后报 detached', () => {
+  const btn = new MockElement('button', { text: 'ok', rect: { left: 0, top: 0, width: 10, height: 10 } });
+  const { tree } = fresh([btn]);
+  tree.generate();
+  assert.equal(tree.explainRefFailure('ref_1'), null);
+  // 模拟导航/组件卸载：元素仍在内存但已不在文档里
+  btn.isConnected = false;
+  assert.equal(tree.explainRefFailure('ref_1'), 'detached');
+  // 再取元素应返回 null（顺带清理无效 ref）
+  assert.equal(tree.getElementByRef('ref_1'), null);
+});
+
+test('explainRefFailure 与 getElementByRef 判定一致：均不以已脱离元素为有效', () => {
+  const btn = new MockElement('button', { text: 'ok', rect: { left: 0, top: 0, width: 10, height: 10 } });
+  const { tree } = fresh([btn]);
+  tree.generate();
+  btn.isConnected = false;
+  // 两者不能一个说无效一个说有效，否则错误文案与实际行为矛盾
+  assert.equal(tree.getElementByRef('ref_1'), null);
+  assert.notEqual(tree.explainRefFailure('ref_1'), null);
+});
+
+
+// ── 复合控件值域内联（S17）────────────────────────────────────────────────────
+
+test('S17：select 内联选项数与前几项', () => {
+  const sel = new MockElement('select', { attrs: { 'aria-label': '城市' } });
+  sel.options = [
+    { value: 'bj', text: '北京' }, { value: 'sh', text: '上海' },
+    { value: 'gz', text: '广州' }, { value: 'sz', text: '深圳' },
+    { value: 'hz', text: '杭州' },
+  ];
+  const { tree } = fresh([sel]);
+  const out = tree.generate().tree;
+  assert.match(out, /options=5 \[北京, 上海, 广州, 深圳, …\]/,
+    '应内联选项总数与前 4 项（第 5 项用 … 省略）');
+});
+
+test('S17：选项不超预览数时不加省略号', () => {
+  const sel = new MockElement('select', { attrs: { 'aria-label': '性别' } });
+  sel.options = [{ value: 'm', text: '男' }, { value: 'f', text: '女' }];
+  const { tree } = fresh([sel]);
+  assert.match(tree.generate().tree, /options=2 \[男, 女\]/);
+});
+
+test('S17：range/number 内联 min/max/step', () => {
+  const range = new MockElement('input', { type: 'range' });
+  range.min = '0'; range.max = '100'; range.step = '5'; range.value = '20';
+  const { tree } = fresh([range]);
+  const out = tree.generate().tree;
+  assert.match(out, /min=0 max=100 step=5/, '应内联值域');
+  assert.match(out, /value="20"/, '当前值仍输出');
+});
+
+test('S17：普通文本输入框不输出值域（避免每行变长）', () => {
+  const txt = new MockElement('input', { type: 'text', attrs: { placeholder: '用户名' } });
+  const { tree } = fresh([txt]);
+  const out = tree.generate().tree;
+  assert.ok(!out.includes('min=') && !out.includes('options='));
+});
+
+// ── 新元素标记（S18）──────────────────────────────────────────────────────────
+
+test('S18：首轮不标新元素，第二轮标出新增元素', () => {
+  const a = new MockElement('button', { text: '固定的' });
+  const body = new MockElement('body');
+  body.add(a);
+  const { tree } = loadTree({ body });
+
+  const first = tree.generate();
+  assert.ok(!first.tree.includes('*'), '首轮没有对比基准，不标');
+  assert.equal(first.newElements, 0);
+
+  // 动态出现一个新元素（Toast / 弹层 / 列表项）
+  const b = new MockElement('button', { text: '新出现的' });
+  body.add(b);
+  const second = tree.generate();
+  assert.match(second.tree, /\* \[ref_2\] button "新出现的"/, '新元素应带 * 前缀');
+  assert.ok(!/\* \[ref_1\]/.test(second.tree), '老元素不应被标记');
+  assert.equal(second.newElements, 1);
+});
+
+test('S18：第三轮不再重复标记（已是基准的一部分）', () => {
+  const body = new MockElement('body');
+  const a = new MockElement('button', { text: 'a' });
+  body.add(a);
+  const { tree } = loadTree({ body });
+  tree.generate();
+  const b = new MockElement('button', { text: 'b' });
+  body.add(b);
+  assert.equal(tree.generate().newElements, 1);
+  const third = tree.generate();
+  assert.equal(third.newElements, 0, '第三轮 b 已在基准里，不应再标');
+  assert.ok(!third.tree.includes('*'));
+});
+
+test('S18：* 标记不破坏子 frame 的 ref 前缀（prefixTreeRefs 联动）', () => {
+  const tree = '* [ref_1] button "新的"\n  [ref_2] textbox "x"';
+  const out = prefixTreeRefs(tree, 3);
+  assert.match(out, /\* \[f3\.ref_1\] button "新的"/, '带标记的行也要加前缀');
+  assert.match(out, /\[f3\.ref_2\] textbox "x"/, '普通行照常加前缀');
+});

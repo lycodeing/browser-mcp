@@ -595,6 +595,16 @@ test('扩展 manifest 版本与 relay package.json 一致（两侧需手工同�
   const manifest = JSON.parse(
     readFileSync(path.join(here, '..', '..', 'extension', 'manifest.json'), 'utf8'),
   );
-  assert.equal(manifest.version, pkg.version,
+assert.equal(manifest.version, pkg.version,
     `extension/manifest.json (${manifest.version}) 与 relay/package.json (${pkg.version}) 版本不一致`);
+});
+
+// S13：服务级 instructions 必须真的随 initialize 下发，否则它只是一段死代码。
+test('MCP initialize 下发三行工作流 instructions', async () => {
+  const client = await connectClient();
+  const instructions = client.getInstructions();
+  assert.ok(typeof instructions === 'string' && instructions.length > 0, 'instructions 应随握手下发');
+  assert.match(instructions, /Batch predictable actions/, '应包含批量行动指引');
+  assert.match(instructions, /Read before acting/, '应包含先读页面再动作的指引');
+  assert.match(instructions, /re-run read_page\/find/, '应包含导航后重读的指引');
 });

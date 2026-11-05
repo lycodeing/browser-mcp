@@ -3,7 +3,10 @@
 
 import { wellFormed } from './text.js';
 
-const REF_AT_LINE_START = /^(\s*)\[(ref_\d+)\]/gm;
+// 行首允许一个可选的 "* " 新元素标记（S18 由 accessibility-tree 添加）。
+// 不回退这一步的话，标了新元素的子 frame 行匹配不到，ref 前缀会漏加，
+// 模型拿到的 ref 点了就报 not found。
+const REF_AT_LINE_START = /^(\s*)(\* )?\[(ref_\d+)\]/gm;
 
 export function parseRef(input) {
   if (typeof input !== 'string') return null;
@@ -15,10 +18,11 @@ export function formatRef(frameId, ref) {
   return frameId ? `f${frameId}.${ref}` : ref;
 }
 
-/** 只改行首的 [ref_N]，不碰文本内容里碰巧出现的 "[ref_1]" */
+/** 只改行首的 [ref_N]，不碰文本内容里碰巧出现的 "[ref_1]"；保留 * 新元素标记 */
 export function prefixTreeRefs(tree, frameId) {
   if (!frameId) return tree;
-  return tree.replace(REF_AT_LINE_START, (_, indent, ref) => `${indent}[${formatRef(frameId, ref)}]`);
+  return tree.replace(REF_AT_LINE_START,
+    (_, indent, marker, ref) => `${indent}${marker || ''}[${formatRef(frameId, ref)}]`);
 }
 
 function byFrameId(a, b) {

@@ -18,6 +18,7 @@ import {
   parseRef, formatRef, mergeFrameTrees, mergeFindResults, formatFindLines, resolveFrameOffset, toTopPoint,
 } from './lib/frames.js';
 import { safeSlice, wellFormed, clipUrl } from './lib/text.js';
+import { resolveStepVariables } from './lib/replay.js';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 const RELAY_URL = 'ws://127.0.0.1:16789';
@@ -421,7 +422,7 @@ async function toolRecordList() {
 }
 
 async function toolRecordRun(args) {
-  const { tabId, name, strict = true, stepDelayMs = 300 } = args || {};
+  const { tabId, name, strict = true, stepDelayMs = 300, variables } = args || {};
   if (!Number.isInteger(tabId)) return err('tabId is required');
   if (!name) return err('name is required');
   if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -452,7 +453,7 @@ async function toolRecordRun(args) {
     const step = steps[i];
     let outcome;
     try {
-      outcome = await replayStep(tabId, step, strict);
+      outcome = await replayStep(tabId, step, strict, variables);
     } catch (e) {
       if (strict) {
         return err(`Step ${i + 1}/${steps.length} (${step.note || step.tool}) failed: ${e.message}`);
@@ -468,7 +469,30 @@ async function toolRecordRun(args) {
 }
 
 // 单步回放；strict=false 时失败返回 { skipped, reason }，strict=true 抛错（附候选）
-async function replayStep(tabId, step, strict) {
+// S15 自愈：定位失败时重新读一次页面快照再试（Stagehand 的 selfHeal 思路）。
+// 场景：页面刚导航/异步渲染完，元素此刻才出现；或录制时的 target 文本在 DOM 里
+// 因框架重渲染变了周围结构。重新 read_page 让 a11y 树重建、ref 重新分配，再走一遍
+// 四级兜底往往就能命中。只重试一次——反复重试既拖慢回放，也掩盖真正的选择器失配。
+async function findElementByTargetWithHeal(tabId, target) {
+  const first = await findElementByTarget(tabId, target);
+  if (!first.error) return first;
+  try {
+    // 重新注入内容脚本并生成一次快照：让 accessibility-tree 的 ref 表与页面状态对齐
+    await ensureCs(tabId);
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => globalThis.__accessibilityTree?.generate?.('all', 15, 20000, null),
+    }).catch(() => {});
+    const healed = await findElementByTarget(tabId, target);
+    if (!healed.error) return { ...healed, healed: true };
+    // 两次都失败：保留第一次的原因（更贴近录制时的状态），并注明已重试
+    return { error: `${first.error} (retried after a fresh snapshot; still not found)` };
+  } catch {
+    return first;
+  }
+}
+
+async function replayStep(tabId, step, strict, variables) {
   const args = step.args || {};
   switch (step.tool) {
     case 'navigate':
@@ -480,7 +504,7 @@ async function replayStep(tabId, step, strict) {
     case 'key':
       return void (await toolComputer({ tabId, action: 'key', text: args.key }));
     case 'click': {
-      const found = await findElementByTarget(tabId, args.target);
+      const found = await findElementByTargetWithHeal(tabId, args.target);
       if (found.error) {
         const msg = `target not found: ${describeTarget(args.target)} — ${found.error}`;
         if (strict) throw new Error(msg);
@@ -489,13 +513,22 @@ async function replayStep(tabId, step, strict) {
       return void (await toolClick({ tabId, ref: found.ref }));
     }
     case 'form_input': {
-      const found = await findElementByTarget(tabId, args.target);
+      const found = await findElementByTargetWithHeal(tabId, args.target);
       if (found.error) {
         const msg = `target not found: ${describeTarget(args.target)} — ${found.error}`;
         if (strict) throw new Error(msg);
         return { skipped: true, reason: msg };
       }
-      return void (await toolFormInput({ tabId, ref: found.ref, value: args.value }));
+      // S16：解析 {{var}} 占位符（密码等）。缺参数时明确报缺哪个变量，而不是把
+      // 占位符原样填进输入框（那样会静默写错值，比报错难查得多）。
+      const resolved = resolveStepVariables(args.value, variables);
+      if (resolved.missing.length) {
+        const msg = `missing variable(s) for this step: ${resolved.missing.map((n) => `{{${n}}}`).join(', ')}. `
+          + 'Pass them via record_run variables, e.g. {"password":"…"}';
+        if (strict) throw new Error(msg);
+        return { skipped: true, reason: msg };
+      }
+      return void (await toolFormInput({ tabId, ref: found.ref, value: resolved.value }));
     }
     default:
       return { skipped: true, reason: `unknown tool "${step.tool}"` };
@@ -514,6 +547,7 @@ function describeTarget(target) {
   if (target.frameId) parts.push(`frame=f${target.frameId}`);
   return parts.join(' ') || safeSlice(JSON.stringify(target), 120);
 }
+
 
 // target 多路兜底定位：text → aria/placeholder → role+tag → cssPath。
 // frameId 只作为**软偏好**（同分时优先），不做硬过滤：录制时写入的是当次会话的数字
@@ -694,6 +728,21 @@ const refNotFound = (refStr) => parseRef(refStr)?.frameId
   ? `Element not found: ${refStr}. The frame may have navigated; run read_page or find again.`
   : `Element not found: ${refStr}`;
 
+// ref 失效原因 → 可操作提示（S1）。页面侧 explainRefFailure 给出原因，
+// 这里翻译成模型能直接执行的动作，而不是笼统的 "Element not found"——
+// 参考 nanobrowser 的「失效带原因」。原因缺省时退回通用文案。
+const REF_FAILURE_HINTS = {
+  'detached': 'the element was removed from the page (navigation or a UI re-render); run read_page or find again to get current refs',
+  'gc-collected': 'the element is no longer retained by the page; run read_page or find again',
+  'never-assigned': 'this ref was never assigned in the current page session (it may come from an earlier snapshot after navigation); run read_page or find again',
+};
+
+/** 把页面侧解释出的失效原因拼成完整错误文案 */
+function refFailureMessage(refStr, reason) {
+  const hint = REF_FAILURE_HINTS[reason];
+  return hint ? `Element not found: ${refStr} — ${hint}.` : refNotFound(refStr);
+}
+
 // 在 ref 所属的 frame 里执行；frame 已不存在时返回 undefined
 async function runInRefFrame(tabId, parsed, func, args) {
   try {
@@ -703,6 +752,23 @@ async function runInRefFrame(tabId, parsed, func, args) {
     return r?.result;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * 解析 ref 当前的失效原因（S1）：在 ref 所属 frame 里问 accessibility-tree。
+ * 返回 null 表示 ref 有效，否则返回 detached/gc-collected/never-assigned。
+ * 拿不到原因（frame 不在、脚本未注入）时返回 null，由调用方的通用文案兜底。
+ */
+async function explainRefFailure(tabId, refStr) {
+  const parsed = parseRef(refStr);
+  if (!parsed) return null;
+  try {
+    return await runInRefFrame(tabId, parsed,
+      (r) => globalThis.__accessibilityTree?.explainRefFailure?.(r) ?? null,
+      [parsed.ref]) ?? null;
+  } catch {
+    return null;
   }
 }
 
@@ -1104,7 +1170,12 @@ async function setFieldValue(tabId, ref, value) {
       : { success: false, error: 'Form value script not available' },
     [parsed.ref, value]);
   if (!res) return { error: refNotFound(ref) };
-  if (!res.success) return { error: res.error === 'not-found' ? refNotFound(ref) : (res.error||'Failed to set value') };
+  if (!res.success) {
+    if (res.error !== 'not-found') return { error: res.error || 'Failed to set value' };
+    // ref 解析失败时问一句原因，给模型可执行的动作而非笼统的 not found（S1）
+    const reason = await explainRefFailure(tabId, ref);
+    return { error: refFailureMessage(ref, reason) };
+  }
   return { fieldName: res.fieldName };
 }
 

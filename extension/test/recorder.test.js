@@ -407,7 +407,7 @@ test('stop 时 pending input 补发，不丢最后一步', async () => {
 
 // ── 密码脱敏 ─────────────────────────────────────────────────────────────────
 
-test('密码框的 value 替换为 <REDACTED>', async () => {
+test('密码框的 value 替换为 {{password}} 占位符（S16）', async () => {
   const doc = buildDocument();
   const { recorder } = loadRecorder({ doc });
   const events = [];
@@ -420,8 +420,10 @@ test('密码框的 value 替换为 <REDACTED>', async () => {
   await new Promise(r => setTimeout(r, 360));
 
   assert.equal(events.length, 1);
-  assert.equal(events[0].step.args.value, '<REDACTED>');
-  assert.notEqual(events[0].step.args.value, 'p@ssw0rd!');
+  // 占位符而非 REDACATED：回放时由调用方注入实值，凭据因此不进 flows JSON / GIF / 上下文
+  assert.equal(events[0].step.args.value, '{{password}}');
+  assert.notEqual(events[0].step.args.value, 'p@ssw0rd!', '明文绝不能落入录制步骤');
+  assert.match(events[0].step.note, /密码，回放时注入/, 'note 应提示该步需要注入密码');
 });
 
 test('非密码 input 的 value 原样记录', async () => {
