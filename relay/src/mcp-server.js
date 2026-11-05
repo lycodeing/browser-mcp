@@ -175,6 +175,7 @@ const SCHEMAS = {
     frameId: num(z.number().int().min(0)).optional().describe('Extract text from this frame only: 0 = main frame (default), f<id> for iframes'),
     allFrames: bool().optional().describe('Merge text from every frame, each section headed by its frame'),
     max_chars: num(z.number().min(1000).max(200000)).optional().default(50000).describe('Approximate max characters to return to the model. Default 50000'),
+    start_from_char: num(z.number().int().min(0)).optional().describe('Resume cursor for long pages: pass the next_start_char reported by the previous call (single frame only, not with allFrames)'),
   },
   file_upload: {
     tabId: lenientTabId(),
@@ -642,6 +643,51 @@ async function spillLargeImages(result) {
   return result;
 }
 
+// ─── 出站响应总预算（RESPONSE_CAP）────────────────────────────────────────────
+// 各工具的 max_chars/maxChars/bodyLimit 只管自己，多 frame 合并 + 多 content 项叠加后
+// 整体仍可能超限，而 MCP 客户端有硬性拒收线（Claude Code 约 25K token；按快照约
+// 3 chars/token 折算 ≈ 80K 字符）。BrowserMCP 正是按这条拒收线倒推出同样量级的硬上限
+// （其响应注释原文："Claude Code refuses MCP results over 25K tokens, and snapshots run
+// about 3 characters per token"）。这里是 relay 层的最后一道兜底：超限时把最大的文本项
+// 落盘、替换为路径指引，保持信息可获得而不撑爆客户端。
+const RESPONSE_CAP_CHARS = 80000;
+
+/**
+ * 文本总长超 RESPONSE_CAP_CHARS 时，把最长的文本项写入 spill 目录并替换为路径指引。
+ * 只处理 text 项（图片由 spillLargeImages 单独管），且始终保留第一个 text 项的前缀摘要，
+ * 让模型知道拿到了什么、去哪里读全文。
+ */
+async function capResponseText(result) {
+  if (!result?.content) return result;
+  const texts = result.content
+    .map((c, i) => ({ c, i }))
+    .filter(({ c }) => c?.type === 'text' && typeof c.text === 'string');
+  if (!texts.length) return result;
+
+  let total = texts.reduce((n, { c }) => n + c.text.length, 0);
+  if (total <= RESPONSE_CAP_CHARS) return result;
+
+  // 从最大的文本项开始落盘，直到总长回到预算内（至少保留第一项的头 2000 字符）
+  const ordered = [...texts].sort((a, b) => b.c.text.length - a.c.text.length);
+  for (const { c } of ordered) {
+    if (total <= RESPONSE_CAP_CHARS) break;
+    const stamp = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const file = path.join(SPILL_DIR, `text-${stamp}.txt`);
+    try {
+      await fsp.mkdir(SPILL_DIR, { recursive: true });
+      await fsp.writeFile(file, c.text, 'utf8');
+    } catch { continue; } // 落盘失败就保留原文，宁可超限也不能丢内容
+    const original = c.text.length;
+    const head = c.text.slice(0, 2000);
+    const replacement = `${head}\n\n[...truncated: ${original} chars total, `
+      + `response exceeded the ${RESPONSE_CAP_CHARS}-char cap. Full text saved to ${file}. `
+      + 'Read that file only if needed, or narrow the request (max_chars / bodyLimit / depth / filter).]';
+    total -= original - replacement.length;
+    c.text = replacement;
+  }
+  return result;
+}
+
 // ─── 出站内容清洗 ─────────────────────────────────────────────────────────────
 
 /** 丢弃所有残留的 x-file 项：不带 saveTo 或写盘失败的兜底，保证非标准类型不泄漏给客户端 */
@@ -729,6 +775,7 @@ async function relay(tool, args) {
         };
       }
     }
+    // 出口链：saveTo 落盘 → 大图转路径 → x-file 落盘 → 总预算兜底（超 80K 字符的文本落盘）
     let out = await spillLargeImages(await applySaveTo(args, result));
     const xfile = await applyXFile(args, out);
     if (xfile.error) {
@@ -737,7 +784,7 @@ async function relay(tool, args) {
         isError: true,
       };
     }
-    return stripXFile(out);
+    return capResponseText(stripXFile(out));
   }
   // 扩展可能回 {id} 而不带 result（bridge 会 resolve undefined），JSON.stringify(undefined)
   // 返回 undefined 而非字符串，会让 content item 的 text 非字符串、SDK 序列化失败。

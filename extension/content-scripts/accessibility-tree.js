@@ -80,6 +80,19 @@
     return clip(s, 120);
   }
 
+  // 子树里是否还有可交互元素。有则绝不能内联文本，否则那些可操作目标会从树里消失。
+  // 深度设上限：极深嵌套时保守地当作"有"，宁可不降噪也不丢元素。
+  function hasInteractiveDescendant(el, depth = 0) {
+    if (depth > 6) return true;
+    for (const child of el.children) {
+      const t = child.tagName.toLowerCase();
+      if (SKIP_TAGS.has(t)) continue;
+      if (isInteractive(child, t)) return true;
+      if (hasInteractiveDescendant(child, depth + 1)) return true;
+    }
+    return false;
+  }
+
   function walk(el, level, domDepth, ctx, absorbed) {
     if (ctx.full || !el || el.nodeType !== 1 || domDepth > MAX_DOM_DEPTH) return;
     const tag = el.tagName.toLowerCase();
@@ -91,13 +104,31 @@
 
     const interactive = isInteractive(el, tag);
     let line = null;
+    // 本行实际输出的文本（Rule 5 需要在 if 块外与子元素文本比较，故在函数作用域声明）
+    let rawText = '';
+    // 本节点是否吸收了整棵子树（Rule 3/6）；同样要在块外供 Rule 5 判断
+    let absorbSubtree = absorbed;
 
     if (style.visibility !== 'hidden') {
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
         const explicitRole = el.getAttribute('role') || el.getAttribute('aria-role');
         const label = getLabel(el);
-        const own = absorbed ? '' : getOwnText(el);
+        let own = absorbed ? '' : getOwnText(el);
+        // ── 快照降噪（移植 playwright Distiller 的三条无损规则）──────────────────
+        // 典型来源：<div role="button"><span>提交</span></div>——容器自身无文本，
+        // 文本藏在唯一子元素里；旧实现输出「button」空行 + 子行「span "提交"」两行，
+        // 既费 token 又让模型看到两个候选。规则作用后合并成一行，ref 仍指向容器。
+        //
+        // 前提：子树内没有可交互元素。有的话绝不能上提/吸收，否则孙辈的可操作目标
+        // 会从树里消失（hasInteractiveDescendant 保证）。
+        if (!label && !own && (explicitRole || INTERACTIVE_ROLES.has(getRole(el, tag)))
+            && el.children.length > 0 && !hasInteractiveDescendant(el)) {
+          // Rule 3/6：容器的可访问名由其纯文本内容贡献 → 取整棵子树文本作为自身文本，
+          // 并吸收子树（子孙不再单独输出）
+          own = clip(el.innerText, 120);
+          absorbSubtree = true;
+        }
         const wanted = ctx.filter === 'interactive'
           ? interactive
           : interactive || (!absorbed && (explicitRole || STRUCTURAL.has(tag) || label || own));
@@ -105,10 +136,10 @@
           // 文本三选一：显式 label > ABSORB 标签的 innerText > 自身文本子节点。
           // own 只取直接文本子节点（ABSORB 设计前提：父节点文本已由 innerText 表达，
           // 子孙不再重复），不能换成 textContent 全子树文本。三者都已 clip（归一+码点截断）。
-          const rawText = label || (ABSORB_TAGS.has(tag) ? clip(el.innerText, 120) : own);
+          rawText = label || (ABSORB_TAGS.has(tag) ? clip(el.innerText, 120) : own);
           const checked = (el.type === 'checkbox' || el.type === 'radio') ? ` checked=${el.checked}` : '';
           // 密码框只报告"有值"，绝不输出明文：用户在页面手输密码后调 read_page，
-          // 旧实现会把密码原文送进模型上下文与会话日志（recorder 侧早已 REDACTED，
+          // 旧实现会把密码原文进模型上下文与会话日志（recorder 侧早已 REDACTED，
           // 同一产品内隐私口径必须一致）。
           let value = '';
           if ((tag === 'input' || tag === 'textarea') && el.value) {
@@ -118,6 +149,7 @@
           // 引号字段统一在构造行时转义一次，避免 rawText 里含 " 提前闭合
           line = `[${assignRef(el)}] ${getRole(el, tag)}${disabled}${checked}${value}${rawText ? ` "${esc(rawText)}"` : ''}`;
         }
+        if (absorbSubtree) absorbed = true;
       }
     }
 
@@ -128,6 +160,21 @@
       ctx.chars += line.length + level * 2 + 1;
       if (ctx.chars > ctx.maxChars) { ctx.full = true; return; }
       childLevel = level + 1;
+      // Rule 5（removeNameRepeatingChild）：唯一子元素的文本与父节点已输出的名字
+      // 完全相同时，子元素是纯冗余（<div role="group" "库存状态"><span>库存状态</span>）。
+      // 此时代替它输出：名字已经表达过，再打一行只是重复。
+      const kids = renderedChildren(el, tag);
+      if (kids.length === 1 && rawText && !absorbSubtree) {
+        const only = kids[0];
+        const onlyTag = only.tagName.toLowerCase();
+        if (!SKIP_TAGS.has(onlyTag) && !isInteractive(only, onlyTag)
+            && !hasInteractiveDescendant(only)
+            && clip(only.innerText, 120) === rawText) {
+          // 子元素自身还是要分配 ref（find→click 可能命中它），但不单独成行
+          assignRef(only);
+          return;
+        }
+      }
     }
 
     const childAbsorbed = absorbed || ABSORB_TAGS.has(tag);

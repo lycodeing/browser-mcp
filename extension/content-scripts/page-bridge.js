@@ -17,7 +17,14 @@
     clipText: (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n),
   };
 
-  function getPageText(maxChars = 50000) {
+  /**
+   * 提取正文。startFrom 为续读游标（上次返回的 next_start_char），maxChars 为本次窗口大小。
+   * 返回 { url, title, sourceElement, content, totalChars, next_start_char }：
+   * next_start_char 有值表示后面还有内容，模型据此续读而不是靠加大 max_chars 一次吃下
+   * （逐段读对长中文文章更省 token，也让截断位置可见）。旧实现只在末尾塞一句
+   * "truncated — increase max_chars"，模型不知道从哪继续。
+   */
+  function getPageText(maxChars = 50000, startFrom = 0) {
     const url = location.href;
     const title = document.title;
     // 保留段落换行的归一：中文正文的分段全靠 \n，折叠成空格会变一整坨单行
@@ -41,10 +48,20 @@
       content = keepLines(document.body?.innerText || document.body?.textContent || '');
     }
 
-    // 码点安全截断：maxChars 落在 emoji/CJK 扩展 B 代理对中间时回退一位，
+    const totalChars = content.length;
+    const start = Math.max(0, Math.min(Number(startFrom) || 0, totalChars));
+    const end = start + Math.max(1, Number(maxChars) || 50000);
+    // 码点安全截断：窗口末尾落在 emoji/CJK 扩展 B 代理对中间时回退一位，
     // 不留半个字符（旧 slice(0, maxChars) 会切出 U+FFFD 污染输出）
-    content = T.safeSlice(content, maxChars);
-    return { url, title, sourceElement: sourceEl, content };
+    const window = T.safeSlice(content.slice(start), end - start);
+    const nextStart = start + window.length;
+    return {
+      url, title, sourceElement: sourceEl,
+      content: window,
+      totalChars,
+      // 只在确实还有剩余时给游标；等于 totalChars 表示已读完
+      next_start_char: nextStart < totalChars ? nextStart : null,
+    };
   }
 
   function searchElements(query, maxResults = 20) {

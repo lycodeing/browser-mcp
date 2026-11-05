@@ -40,8 +40,15 @@ class MockElement {
     this._rect = rect;
     this.shadowRoot = null;
   }
-  get innerText() { return this._text; }
-  get textContent() { return this._text; }
+  // 真实 DOM 的 innerText 是渲染文本（含后代，且同一段文字只出现一次）。
+  // 降噪规则依赖这一点判断容器是否"有文本"，mock 必须还原。
+  get innerText() {
+    // 若自身 _text 与唯一子元素文本相同，说明是同一段文字（真实 DOM 不会重复），只保留一份
+    const kids = this.children.map((c) => c.innerText || c.textContent || '').filter(Boolean);
+    if (this._text && kids.length === 1 && kids[0] === this._text) return this._text;
+    return [this._text, ...kids].filter(Boolean).join(' ');
+  }
+  get textContent() { return this.innerText; }
   getAttribute(n) { return Object.prototype.hasOwnProperty.call(this._attrs, n) ? this._attrs[n] : null; }
   getBoundingClientRect() {
     return this._rect ?? { left: 0, top: 0, width: 100, height: 20 };
@@ -371,5 +378,73 @@ test('全角空格被折叠（\\s 覆盖 U+3000）', () => {
   const btn = new MockElement('button', { text: '中\u3000文' });
   const { tree } = fresh([btn]);
   assert.equal(tree.generate().tree, '[ref_1] button "中 文"');
+});
+
+// ── 快照降噪（S2，移植 playwright Distiller 三条无损规则）──────────────────────
+
+test('Rule 3/6：纯文本容器的文本上提，子 span 不再单独成行', () => {
+  // <div role="button"><span>提交订单</span></div>：旧实现输出两行
+  // （空名 button + span），模型看到两个候选；降噪后合并为一行，ref 仍指向容器
+  const inner = new MockElement('span', { text: '提交订单' });
+  const btn = new MockElement('div', { attrs: { role: 'button' } }).add(inner);
+  const { tree } = fresh([btn]);
+  const out = tree.generate().tree;
+  assert.equal(out, '[ref_1] button "提交订单"');
+  assert.equal(out.split('\n').length, 1, '应合并为一行');
+  assert.ok(!out.includes('span'), '被吸收的子元素不应出现');
+});
+
+test('降噪必须保留可交互后代：绝不因上提文本而藏掉可操作目标', () => {
+  // 这是降噪的唯一危险点：容器内有可交互元素时不能吸收整棵子树
+  const link = new MockElement('a', { text: '去支付' });
+  const wrap = new MockElement('div', { attrs: { role: 'group' } }).add(link);
+  const { tree } = fresh([wrap]);
+  const out = tree.generate().tree;
+  assert.ok(out.includes('group'), '容器本身应输出');
+  assert.ok(out.includes('去支付'), '内部链接必须仍在树里（否则模型无法操作）');
+  assert.ok(out.includes('link'), '链接的 role 应保留');
+});
+
+test('Rule 5：唯一子元素文本与父名完全相同时不重复输出', () => {
+  const inner = new MockElement('span', { text: '库存状态' });
+  const group = new MockElement('div', { attrs: { role: 'group' }, text: '库存状态' }).add(inner);
+  const { tree } = fresh([group]);
+  const out = tree.generate().tree;
+  assert.equal((out.match(/库存状态/g) || []).length, 1, '同一文本只出现一次');
+  assert.equal(out, '[ref_1] group "库存状态"');
+});
+
+test('Rule 5 只在子元素文本完全一致时生效（部分重叠要各自输出）', () => {
+  const inner = new MockElement('span', { text: '库存状态 - 缺货' });
+  const group = new MockElement('div', { attrs: { role: 'group' }, text: '库存状态' }).add(inner);
+  const { tree } = fresh([group]);
+  const out = tree.generate().tree;
+  assert.ok(out.includes('缺货'), '子元素的额外信息不能被吞掉');
+});
+
+test('降噪不改变 ref 可用性：被吸收的元素仍能分配 ref 供 find→click', () => {
+  const inner = new MockElement('span', { text: '提交订单' });
+  const btn = new MockElement('div', { attrs: { role: 'button' } }).add(inner);
+  const { tree } = fresh([btn]);
+  tree.generate();
+  // 容器 ref 可用
+  assert.equal(tree.getElementByRef('ref_1'), btn);
+});
+
+test('降噪对中文长文本同样生效且不劈代理对', () => {
+  const inner = new MockElement('span', { text: '立即购买😀限时优惠' });
+  const btn = new MockElement('div', { attrs: { role: 'link' } }).add(inner);
+  const { tree } = fresh([btn]);
+  const out = tree.generate().tree;
+  assert.equal(out, '[ref_1] link "立即购买😀限时优惠"');
+  assert.equal(out, out.toWellFormed());
+});
+
+test('无文本且无子元素的容器行为不变（降噪不制造空行）', () => {
+  const empty = new MockElement('div', { attrs: { role: 'group' } });
+  const btn = new MockElement('button', { text: 'ok' });
+  const { tree } = fresh([empty, btn]);
+  const out = tree.generate().tree;
+  assert.equal(out, '[ref_1] group\n[ref_2] button "ok"');
 });
 
