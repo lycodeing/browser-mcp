@@ -494,15 +494,29 @@ async function findElementByTargetWithHeal(tabId, target) {
 
 async function replayStep(tabId, step, strict, variables) {
   const args = step.args || {};
+  // 回放执行的统一出口：工具的失败以 {content, isError:true} 对象返回而非抛出，
+  // 旧实现用 void(await ...) 丢弃返回值，导致 ref 在"定位成功→真正执行"之间失效、
+  // CDP 坐标解析失败、表单写入失败等全部被记成成功步骤——strict 也拦不住
+  // （它只在 replayStep 抛出时才中断，而这些路径不抛）。
+  // 这里统一把错误对象翻译成 strict 的抛出或非 strict 的 skipped。
+  const runTool = async (label, promise) => {
+    const res = await promise;
+    if (res && res.isError) {
+      const msg = (res.content || []).map((c) => c?.text || '').join('\n').replace(/^Error:\s*/, '') || `${label} failed`;
+      if (strict) throw new Error(msg);
+      return { skipped: true, reason: msg };
+    }
+    return undefined;
+  };
   switch (step.tool) {
     case 'navigate':
-      return void (await toolNavigate({ tabId, url: args.url }));
+      return runTool('navigate', toolNavigate({ tabId, url: args.url }));
     case 'wait_for':
-      return void (await toolWaitFor({ tabId, ...args }));
+      return runTool('wait_for', toolWaitFor({ tabId, ...args }));
     case 'downloads':
-      return void (await toolDownloads({ ...args }));
+      return runTool('downloads', toolDownloads({ ...args }));
     case 'key':
-      return void (await toolComputer({ tabId, action: 'key', text: args.key }));
+      return runTool('key', toolComputer({ tabId, action: 'key', text: args.key }));
     case 'click': {
       const found = await findElementByTargetWithHeal(tabId, args.target);
       if (found.error) {
@@ -510,7 +524,7 @@ async function replayStep(tabId, step, strict, variables) {
         if (strict) throw new Error(msg);
         return { skipped: true, reason: msg };
       }
-      return void (await toolClick({ tabId, ref: found.ref }));
+      return runTool('click', toolClick({ tabId, ref: found.ref }));
     }
     case 'form_input': {
       const found = await findElementByTargetWithHeal(tabId, args.target);
@@ -528,7 +542,7 @@ async function replayStep(tabId, step, strict, variables) {
         if (strict) throw new Error(msg);
         return { skipped: true, reason: msg };
       }
-      return void (await toolFormInput({ tabId, ref: found.ref, value: resolved.value }));
+      return runTool('form_input', toolFormInput({ tabId, ref: found.ref, value: resolved.value }));
     }
     default:
       return { skipped: true, reason: `unknown tool "${step.tool}"` };
@@ -1833,10 +1847,12 @@ async function handleMessage(raw) {
     }
     return;
   }
-  // relay 发来的 record_* 专用 method（schema 校验与超时在 relay 侧完成）
+  // relay 发来的 record_* 专用 method（schema 校验与超时在 relay 侧完成）。
+  // record_delete 已由 relay 本地处理（handleRecordLocal），不会再下发到扩展，
+  // 故不在此映射——popup 的删除走 RECORD_POPUP_HANDLERS 的独立路径。
   const RECORD_RELAY_METHODS = {
     'record/start': 'record_start', 'record/stop': 'record_stop',
-    'record/run': 'record_run', 'record/delete': 'record_delete',
+    'record/run': 'record_run',
   };
   const recordTool = RECORD_RELAY_METHODS[msg.method];
   if (recordTool && typeof msg.id === 'number') {

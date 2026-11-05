@@ -84,16 +84,27 @@
   }
 
   // 子树里是否还有可交互元素。有则绝不能内联文本，否则那些可操作目标会从树里消失。
-  // 深度设上限：极深嵌套时保守地当作"有"，宁可不降噪也不丢元素。
-  function hasInteractiveDescendant(el, depth = 0) {
-    if (depth > 6) return true;
+  // 返回三态而非布尔（I1 修复）：
+  //   'none'     — 没有可交互后代：可上提文本，也可吸收整棵子树
+  //   'deep'     — 探查深度超限（>6 层）：确定没有可交互后代在浅层，但深处没探完。
+  //                保守起见**只上提文本、不吸收子树**——名字不丢（这是评审实证的"6 层
+  //                以上丢名"的来源：旧版连上提也一起禁了），但子元素照常单独输出以防漏交互目标
+  //   'found'    — 有可交互后代：既不上提也不吸收（目标必须留在树里）
+  function interactiveDescendant(el, depth = 0) {
+    if (depth > 6) return 'deep';
     for (const child of el.children) {
       const t = child.tagName.toLowerCase();
       if (SKIP_TAGS.has(t)) continue;
-      if (isInteractive(child, t)) return true;
-      if (hasInteractiveDescendant(child, depth + 1)) return true;
+      if (isInteractive(child, t)) return 'found';
+      const r = interactiveDescendant(child, depth + 1);
+      if (r === 'found') return 'found';
+      if (r === 'deep') return 'deep';
     }
-    return false;
+    return 'none';
+  }
+  // 向后兼容的布尔包装（其他调用方仍按真值判断"是否有可交互后代"）
+  function hasInteractiveDescendant(el) {
+    return interactiveDescendant(el) !== 'none';
   }
 
   // ── 复合控件的值域内联（S17）──────────────────────────────────────────────────
@@ -153,13 +164,16 @@
         // 既费 token 又让模型看到两个候选。规则作用后合并成一行，ref 仍指向容器。
         //
         // 前提：子树内没有可交互元素。有的话绝不能上提/吸收，否则孙辈的可操作目标
-        // 会从树里消失（hasInteractiveDescendant 保证）。
+        // 会从树里消失（interactiveDescendant 三态保证）。
         if (!label && !own && (explicitRole || INTERACTIVE_ROLES.has(getRole(el, tag)))
-            && el.children.length > 0 && !hasInteractiveDescendant(el)) {
-          // Rule 3/6：容器的可访问名由其纯文本内容贡献 → 取整棵子树文本作为自身文本，
-          // 并吸收子树（子孙不再单独输出）
-          own = clip(el.innerText, 120);
-          absorbSubtree = true;
+            && el.children.length > 0) {
+          const desc = interactiveDescendant(el);
+          if (desc !== 'found') {
+            // 'none' 与 'deep' 都上提文本（名字不丢——这是 I1 修复的关键）；
+            // 但只有 'none'（确定无交互后代）才吸收子树，'deep'（深处没探完）保守保留子元素输出
+            own = clip(el.innerText, 120);
+            if (desc === 'none') absorbSubtree = true;
+          }
         }
         const wanted = ctx.filter === 'interactive'
           ? interactive

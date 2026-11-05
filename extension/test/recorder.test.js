@@ -612,3 +612,62 @@ test('injectHighlight：click 红 / input 绿，2 秒后自动移除', async () 
   await new Promise(r => setTimeout(r, 2100));
   assert.equal(doc.body.children.length, 0); // 高亮框到期移除
 });
+
+// ── I3：composing 挂起状态的兜底复位 ─────────────────────────────────────────
+
+test('组合中点击别处后录制不卡死（IME 未补发 compositionend 的场景）', async () => {
+  const doc = buildDocument();
+  const { recorder } = loadRecorder({ doc });
+  const events = [];
+  recorder.start((r) => events.push(r));
+
+  const input = new MockElement('input', { attrs: { placeholder: '搜索' } });
+  const other = new MockElement('button', { text: '提交' });
+  doc.body.add(input, other);
+
+  // 开始拼音组合，但**不发 compositionend**（模拟 IME 异常或用户直接点击别处）
+  dispatch(doc, 'compositionstart', input);
+  input.value = 'ni';
+  dispatch(doc, 'input', input, { isComposing: true });
+  await new Promise(r => setTimeout(r, 400));
+  assert.equal(events.length, 0, '组合中不应录中间态');
+
+  // 用户直接点击别处——组合就此结束，录制必须恢复
+  dispatch(doc, 'click', other);
+  assert.equal(events.length, 1, '点击应被正常录制');
+  assert.equal(events[0].step.tool, 'click');
+
+  // 后续普通输入不再被吞（组合状态已复位）
+  input.value = '你好';
+  dispatch(doc, 'input', input);
+  await new Promise(r => setTimeout(r, 400));
+  assert.equal(events.length, 2, '复位后输入应照常录制');
+  assert.equal(events[1].step.args.value, '你好');
+});
+
+test('组合状态超时后自动复位，不永久吞事件', async () => {
+  const doc = buildDocument();
+  const { recorder } = loadRecorder({ doc });
+  const events = [];
+  recorder.start((r) => events.push(r));
+
+  const input = new MockElement('input', { attrs: { placeholder: '备注' } });
+  doc.body.add(input);
+
+  // 在派发 compositionstart 之前冻结时间：recorder 记录 composingSince 用的就是
+  // 同一个 Date.now()，提前冻结才能让"开始时间"落在过去，超时判断才成立
+  const origNow = Date.now;
+  const past = origNow() - 31000;
+  Date.now = () => past;
+  dispatch(doc, 'compositionstart', input);
+  // 恢复真实时间（组合开始时间已停在 31 秒前）
+  Date.now = origNow;
+
+  input.value = '中间态';
+  dispatch(doc, 'input', input); // 触发 isComposingNow 的超时判断
+  await new Promise(r => setTimeout(r, 400));
+
+  // 超时不吞：这一笔应被录下来（而不是被挂起状态吞掉）
+  assert.ok(events.length >= 1, '超时后输入应恢复录制');
+  assert.equal(events[events.length - 1].step.args.value, '中间态');
+});

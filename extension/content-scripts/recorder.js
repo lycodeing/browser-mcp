@@ -24,8 +24,30 @@
   // pendingInput:{ step, timer } | null —— 同一元素的连续 input 300ms 静默后只发一次
   let pendingInput = null;
   let lastInputEl = null;
-  // IME 组合进行中（compositionstart..end）：期间不录 input/keydown，避免拼音中间态成步
+  // IME 组合进行中（compositionstart..end）：期间不录 input/keydown，避免拼音中间态成步。
+  // 复位不能只靠 compositionend：用户在组合中直接点击别处（blur）、或某些 IME/浏览器
+  // 不补发 compositionend 时，composing 会永久为 true，此后所有 input/keydown 都被静默
+  // 吞掉（评审实证的 I3：录制无声失效）。因此加超时兜底与点击复位。
   let composing = false;
+  let composingSince = 0;
+  // 组合状态最长挂起时间：正常 IME 组合远短于此（几秒级），超时即认为组合已非正常结束
+  const COMPOSING_TIMEOUT_MS = 30_000;
+
+  /** 组合是否仍在有效期内（超时就当作已结束，不再吞事件） */
+  function isComposingNow() {
+    if (!composing) return false;
+    if (Date.now() - composingSince > COMPOSING_TIMEOUT_MS) {
+      composing = false; // 超时兜底：IME 很可能没补发 compositionend
+      return false;
+    }
+    return true;
+  }
+
+  /** 结束组合状态（compositionend / 超时 / 点击切换焦点时统一走这里） */
+  function endComposing() {
+    composing = false;
+    composingSince = 0;
+  }
 
   // ── 元素识别 ────────────────────────────────────────────────────────────────
 
@@ -226,7 +248,7 @@
       if (!NAV_KEYS.has(e.key)) return;
       // IME 组合中的按键不是用户意图：选词 Enter（确认候选）、取消 Escape 都会到这里。
       // keyCode 229 是组合期间的固定哨兵值，isComposing 在部分浏览器滞后，两者都查。
-      if (e.isComposing || e.keyCode === 229 || composing) return;
+      if (e.isComposing || e.keyCode === 229 || isComposingNow()) return;
       const el = e.target;
       const tag = el.tagName.toLowerCase();
       if (!isInteractive(el)) return;
@@ -253,12 +275,15 @@
       if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
       if (e.type === 'change' && tag !== 'select') return; // input 事件已覆盖，change 只兜底 select
       // IME 组合中（拼音选词）不录，由 compositionend 统一录最终值
-      if (e.isComposing || composing) return;
+      if (e.isComposing || isComposingNow()) return;
       queueInputStep(el, e.type);
       return;
     }
 
     if (e.type === 'click') {
+      // 点击别处意味着组合输入已结束（无论 IME 是否补发 compositionend）——
+      // 必须在这里复位，否则组合中点击其他元素后，录制会一直停在挂起状态（I3）。
+      if (composing) endComposing();
       handleClick(e.target);
     }
   }
@@ -292,9 +317,9 @@
   // IME 组合状态：compositionstart 到 compositionend 之间挂起 input 录制，
   // 否则选词停顿超过 debounce 窗口会把拼音中间态录成独立步骤。
   function handleComposition(e) {
-    if (e.type === 'compositionstart') { composing = true; return; }
+    if (e.type === 'compositionstart') { composing = true; composingSince = Date.now(); return; }
     if (e.type !== 'compositionend') return;
-    composing = false;
+    endComposing();
     if (!isRecording || !onEvent) return;
     const el = e.target;
     if (!el || el.nodeType !== 1) return;
@@ -358,7 +383,7 @@
     // 停止前把 debounce 中的最后一笔输入发出，避免丢步骤
     flushPendingInput();
     isRecording = false;
-    composing = false;
+    endComposing();
     onEvent = null;
     return true;
   }

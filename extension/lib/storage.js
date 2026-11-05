@@ -1,5 +1,7 @@
 // storage 工具的纯逻辑：入参校验、注入页面执行的函数、结果格式化。
 
+import { safeSlice } from './text.js';
+
 const ACTIONS = ['list', 'get', 'set', 'remove', 'clear', 'idb'];
 const AREAS = ['local', 'session'];
 export const DEFAULT_MAX_CHARS = 2000;
@@ -108,14 +110,16 @@ export async function pageStorageOp(spec) {
       for (let i = 0; i < Math.min(total, MAX_KEYS); i++) {
         const k = store.key(i);
         const v = store.getItem(k) ?? '';
-        entries.push({ key: k, bytes: byteLength(v), preview: v.length > PREVIEW ? v.slice(0, PREVIEW) : v, cut: v.length > PREVIEW });
+        entries.push({ key: k, bytes: byteLength(v), preview: v.length > PREVIEW ? safeSlice(v, PREVIEW) : v, cut: v.length > PREVIEW });
       }
       return { origin, area: areaName, total, entries };
     }
     if (spec.action === 'get') {
       const v = store.getItem(spec.key);
       if (v === null) return { origin, area: areaName, missing: true };
-      return { origin, area: areaName, length: v.length, value: v.slice(0, spec.maxChars) };
+      // 码点安全截断：storage 里的值（页面手写的 JSON、富文本、带 emoji 的状态）
+      // 落在代理对中间会留下半个字符，JSON 序列化后变 U+FFFD 污染输出
+      return { origin, area: areaName, length: v.length, value: safeSlice(v, spec.maxChars) };
     }
     const before = store.length;
     if (spec.action === 'set') {
