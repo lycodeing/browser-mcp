@@ -50,12 +50,14 @@ function gifPath(name) {
 /**
  * 保存流程：写 JSON（含录制元信息）与可选的 GIF。
  * gifBuffer 为空（未开启 GIF 抓帧）时跳过 GIF 文件。
- * version 缺省时补上当前版本，保证 loadFlow 的兼容判据对每个文件都成立。
+ * version 由 relay 强制写入（…json 在前、version 在后）：扩展侧传什么 version 都会被
+ * 覆盖为当前 FLOW_VERSION。否则扩展侧一旦传错（如 version:99），会出现"保存成功但
+ * loadFlow 拒绝读取"的死锁——version 是格式兼容判据，必须由写入方（relay）说了算。
  */
 export async function saveFlow(name, json, gifBuffer) {
   const safe = sanitizeName(name);
   await fsp.mkdir(flowsDir, { recursive: true });
-  const payload = { version: FLOW_VERSION, ...json };
+  const payload = { ...json, version: FLOW_VERSION };
   await fsp.writeFile(jsonPath(safe), JSON.stringify(payload, null, 2), 'utf8');
   if (gifBuffer && gifBuffer.length > 0) {
     await fsp.writeFile(gifPath(safe), gifBuffer);

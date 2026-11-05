@@ -177,7 +177,7 @@ export function formatList(items, { total, label = '' } = {}) {
     if (failed) note = failureReason(e.failed);
     else if (e.status >= 500) note = 'HTTP 5xx';
     else if (e.status >= 400) note = 'HTTP 4xx';
-    return `#${String(e.seq).padEnd(4)} ${e.method.padEnd(5)} ${st} [${(e.type || 'Other').slice(0, 9).padEnd(9)}] ${e.url}${note ? `  ${note}` : ''}`;
+    return `#${String(e.seq).padEnd(4)} ${e.method.padEnd(5)} ${st} [${(e.type || 'Other').slice(0, 9).padEnd(9)}] ${wellFormed(e.url)}${note ? `  ${note}` : ''}`;
   });
   const head = `Network (${items.length} of ${total}${label ? `, ${label}` : ''}):`;
   return `${head}\n\n${lines.join('\n')}`;
@@ -198,7 +198,7 @@ export function formatDetail(e, { rawHeaders = false, requestBody = '', response
   const dur = e.durationMs != null ? `  (${(e.durationMs / 1000).toFixed(1)}s)` : '';
   const status = e.failed ? `FAILED ${failureReason(e.failed)}` : `${e.status ?? '---'} ${e.statusText || ''}`.trim();
   const parts = [
-    `#${e.seq} ${e.method} ${e.url}  → ${status}${dur}`,
+    `#${e.seq} ${e.method} ${wellFormed(e.url)}  → ${status}${dur}`,
     'Request headers', formatHeaders(e.requestHeaders, rawHeaders),
   ];
   if (requestBody) parts.push(requestBody);

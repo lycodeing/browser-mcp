@@ -665,9 +665,12 @@ async function spillLargeImages(result) {
 const RESPONSE_CAP_CHARS = 80000;
 
 /**
- * 文本总长超 RESPONSE_CAP_CHARS 时，把最长的文本项写入 spill 目录并替换为路径指引。
- * 只处理 text 项（图片由 spillLargeImages 单独管），且始终保留第一个 text 项的前缀摘要，
- * 让模型知道拿到了什么、去哪里读全文。
+ * 文本总长超 RESPONSE_CAP_CHARS 时收窄到预算内。策略分两层：
+ *  1) 先对「落盘后确实能变短」的长文本项做落盘替换（跳过替换后反而更长的短项——
+ *     replacement 是 2000 字符前缀 + 约 230 字符指引，对 ≤2233 的项会不减反增）；
+ *  2) 若处理完所有长项仍超（典型：大量中等长度项叠加），直接对整个响应按预算硬截断，
+ *     保住首项前 2000 字符 + 一句总指引 + 原始总长，不再逐项落盘——逐项替换在那种
+ *     形态下只会让总量越截越大（评审实测 50×2000 处理完仍 111K > 80K）。
  */
 async function capResponseText(result) {
   if (!result?.content) return result;
@@ -676,27 +679,47 @@ async function capResponseText(result) {
     .filter(({ c }) => c?.type === 'text' && typeof c.text === 'string');
   if (!texts.length) return result;
 
-  let total = texts.reduce((n, { c }) => n + c.text.length, 0);
+  const totalOf = () => texts.reduce((n, { c }) => n + c.text.length, 0);
+  let total = totalOf();
   if (total <= RESPONSE_CAP_CHARS) return result;
 
-  // 从最大的文本项开始落盘，直到总长回到预算内（至少保留第一项的头 2000 字符）
+  const GUIDANCE = (file, original) => `\n\n[...truncated: ${original} chars total, `
+    + `response exceeded the ${RESPONSE_CAP_CHARS}-char cap. Full text saved to ${file}. `
+    + 'Read that file only if needed, or narrow the request (max_chars / bodyLimit / depth / filter).]';
+  const HEAD = 2000;
+  const REPLACEMENT_OVERHEAD = HEAD + 230; // 指引模板的大致长度
+
+  // 第一层：从最大的项开始，只对"替换后真的更短"的项落盘
   const ordered = [...texts].sort((a, b) => b.c.text.length - a.c.text.length);
   for (const { c } of ordered) {
     if (total <= RESPONSE_CAP_CHARS) break;
+    const original = c.text.length;
+    // 跳过短项：replacement 比原值还长，处理它只会把总额推得更高
+    if (original <= REPLACEMENT_OVERHEAD) continue;
     const stamp = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const file = path.join(SPILL_DIR, `text-${stamp}.txt`);
     try {
       await fsp.mkdir(SPILL_DIR, { recursive: true });
       await fsp.writeFile(file, c.text, 'utf8');
     } catch { continue; } // 落盘失败就保留原文，宁可超限也不能丢内容
-    const original = c.text.length;
-    const head = c.text.slice(0, 2000);
-    const replacement = `${head}\n\n[...truncated: ${original} chars total, `
-      + `response exceeded the ${RESPONSE_CAP_CHARS}-char cap. Full text saved to ${file}. `
-      + 'Read that file only if needed, or narrow the request (max_chars / bodyLimit / depth / filter).]';
+    const replacement = c.text.slice(0, HEAD) + GUIDANCE(file, original);
     total -= original - replacement.length;
     c.text = replacement;
   }
+  if (total <= RESPONSE_CAP_CHARS) return result;
+
+  // 第二层：长项处理后仍超（多为大量中等项叠加），对整个响应硬截断。
+  // 保留首项前 2000 字符 + 总指引，其余项清空——信息总量受控，且明确告诉模型去哪读。
+  const first = ordered[0]?.c ?? texts[0].c;
+  const othersCount = texts.length - 1;
+  const originalTotal = totalOf();
+  first.text = first.text.slice(0, HEAD)
+    + `\n\n[...response hard-truncated to fit the ${RESPONSE_CAP_CHARS}-char cap. `
+    + `Original total ${originalTotal} chars across ${texts.length} content block(s). `
+    + (othersCount > 0
+      ? `${othersCount} more block(s) were dropped. Narrow the request (max_chars / bodyLimit / depth / filter) or read in pages via start_from_char.]`
+      : 'Narrow the request (max_chars / bodyLimit / depth / filter).]');
+  for (const { c } of texts.slice(1)) c.text = '';
   return result;
 }
 
@@ -954,8 +977,13 @@ export function startMcpServer(port = 3000) {
     if (!ext) return res.status(400).json({ error: 'Only .gif and .json flow files are served' });
     const base = raw.slice(0, -(ext.length + 1));
     const safe = flowsStore.sanitizeName(base);
-    // 安全化后与原值不一致，说明带了路径分隔符或危险字符
-    if (!safe || safe !== base) return res.status(400).json({ error: 'Invalid flow name' });
+    // 安全化后与原值不一致，说明带了路径分隔符或危险字符。
+    // 比较前两侧都 NFC 规范化：sanitizeName 会剔掉 NFD 形式的组合音符（如 Cafe + ◌́ → Cafe），
+    // 而 macOS（HFS+）/部分 Linux 会以 NFD 存文件名——不做规范化的话，URL 里的 NFD 名会被
+    // 误判为"含危险字符"而 400，挡住的是合法下载。
+    if (!safe || safe.normalize('NFC') !== base.normalize('NFC')) {
+      return res.status(400).json({ error: 'Invalid flow name' });
+    }
     const file = path.join(flowsStore.getFlowsDir(), `${safe}.${ext}`);
     try {
       await fsp.access(file);

@@ -226,3 +226,13 @@ test('idb：浏览器没有 databases() 时给出明确说明', async () => {
   assert.equal(f.error, false);
   assert.match(f.text, /Cannot access IndexedDB/);
 });
+
+test('M3：get 的码点安全截断——emoji 不被劈成半个代理对', async () => {
+  // storage 的值常含 emoji/富文本，落在代理对中间会留下孤立高代理
+  setWindow({ localStorage: makeStore({ k: '状态😀完成😀超长尾巴' }) });
+  for (const maxChars of [4, 5, 6, 7, 8, 12]) {
+    const r = await pageStorageOp({ action: 'get', area: 'local', key: 'k', maxChars });
+    assert.equal(r.value, r.value.toWellFormed(), `maxChars=${maxChars} 截断后的 value 必须 well-formed`);
+    assert.ok(!/[\uD800-\uDBFF]$/.test(r.value), `maxChars=${maxChars} 末尾不应留下半个高代理`);
+  }
+});
