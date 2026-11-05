@@ -49,6 +49,12 @@
 
   function searchElements(query, maxResults = 20) {
     if (!query) return [];
+    // ref 必须由 accessibility-tree 分配：parseRef 只认 ref_N / f<N>.ref_N 形态，
+    // 旧实现在 tree 缺失时兜底造 `search_N`，find 会把它返回给模型，随后 click 该 ref
+    // 必然报 Element not found 且毫无提示。tree 与 page-bridge 同批注入，缺失说明注入
+    // 已损坏——返回空数组（find 会回 "No elements found"），比返回不可点击的假 ref 诚实。
+    // 注意契约是「返回数组」：searchAllFrames/mergeFindResults 按数组消费，不能返回对象。
+    if (!globalThis.__accessibilityTree) return [];
     // find 的文本匹配：查询词与页面文本都必须过同一套归一（剔零宽字符/PUA、折叠空白、
     // toLowerCase），否则公众号、防复制站点在字间插的零宽字符会让 includes 匹配失败——
     // 模型看到的可视文本是「立即购买」，页面里实际是「立\u200B即\u200B购\u200B买」，
@@ -91,16 +97,15 @@
       }
     })(document, 0);
 
+    // tree 在函数顶部已确保存在（否则早返回空数组）
+    const tree = globalThis.__accessibilityTree;
     for (const el of allEls) {
       if (!isVisible(el)) continue;
       const s = score(el);
       if (s > 0) {
-        // 使用 accessibility-tree 的 getOrAssignRef 获取稳定 ref，确保 find→click 链路互通
-        const tree = globalThis.__accessibilityTree;
-        const ref = tree ? tree.getOrAssignRef(el) : `search_${results.length + 1}`;
-
+        // 用 accessibility-tree 的 getOrAssignRef 获取稳定 ref，确保 find→click 链路互通
         results.push({
-          ref,
+          ref: tree.getOrAssignRef(el),
           role: el.getAttribute('role') || el.tagName.toLowerCase(),
           text: T.clipText(el.innerText || el.textContent || el.getAttribute('aria-label') || '', SEARCH_TEXT_CAP),
           score: s,

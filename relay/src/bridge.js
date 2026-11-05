@@ -46,6 +46,18 @@ export function getExtensionInfo() {
   return { ...extensionInfo, connected: isConnected() };
 }
 
+/**
+ * 同一条 WebSocket 上跑着**两个方向、各自独立递增**的请求 id 序列：
+ *   - relay → 扩展（invokeTool/sendToExtension）：id 由本模块的 nextMessageId 生成，
+ *     回执进 pendingRequests；
+ *   - 扩展 → relay（flow/list、flow/save 等）：id 由扩展侧生成，回执进它自己的 pending 表。
+ * 两个序列都从 1 开始，数值必然重叠，因此**绝不能靠 id 本身区分方向**。
+ *
+ * 区分依赖一条协议不变量：**响应不带 method，请求才带 method**（见下方两个分支，
+ * 以及扩展侧 background.js 的 sendResponseToExtension / requestFromRelay）。
+ * 任何一侧若在响应里带上 method 字段，就会被误判为对向请求而串线。改动消息形态时必须
+ * 同时核对两侧；若将来要更稳妥，可给两个方向的 id 加前缀（relay 用 r1、扩展用 e1）。
+ */
 export function handleExtensionMessage(rawData) {
   let msg;
   try {
@@ -63,7 +75,7 @@ export function handleExtensionMessage(rawData) {
     return;
   }
 
-  // 工具调用响应 (有 id，无 method)
+  // relay 发出请求的响应：有 id、无 method（协议不变量，见函数头注释）
   if (typeof msg.id === 'number' && !msg.method) {
     const pending = pendingRequests.get(msg.id);
     if (!pending) return;
@@ -111,40 +123,10 @@ export function onExtensionRequest(method, handler) {
 }
 
 /**
- * 向扩展发起工具调用，返回 Promise<result>
- */
-export function invokeTool(tool, args, timeoutMs = 60000) {
-  return new Promise((resolve, reject) => {
-    if (!isConnected()) {
-      reject(new Error('No extension connected. Make sure the Chrome extension is running and connected.'));
-      return;
-    }
-
-    const id = nextMessageId++;
-    const timer = setTimeout(() => {
-      pendingRequests.delete(id);
-      reject(new Error(`Tool "${tool}" timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    pendingRequests.set(id, { resolve, reject, timer, tool });
-
-    try {
-      extensionWs.send(JSON.stringify({
-        id,
-        method: 'tools/invoke',
-        params: { tool, arguments: args ?? {} }
-      }));
-    } catch (err) {
-      pendingRequests.delete(id);
-      clearTimeout(timer);
-      reject(err);
-    }
-  });
-}
-
-/**
- * 向扩展发起任意 method 调用并等待响应（invokeTool 的通用版）。
- * record_* 工具里需要扩展侧数据的操作（record_list/run/delete 等）走这里。
+ * 向扩展发起任意 method 调用并等待响应。这是唯一的请求原语：连接检查、id 分配、
+ * 超时定时器、发送失败清理都集中在这里，invokeTool / reloadExtension 都是它的薄封装
+ * （旧实现三段几乎相同的 Promise+timer+send 样板，改超时/清理逻辑要同步三份）。
+ * record_* 工具里需要扩展侧数据的操作（record_run 的 flow/load 等）也走这里。
  */
 export function sendToExtension(method, params, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
@@ -171,29 +153,16 @@ export function sendToExtension(method, params, timeoutMs = 60000) {
   });
 }
 
+/** 向扩展发起工具调用（sendToExtension 的特化：method 固定为 tools/invoke）。 */
+export function invokeTool(tool, args, timeoutMs = 60000) {
+  return sendToExtension('tools/invoke', { tool, arguments: args ?? {} }, timeoutMs);
+}
+
 /**
  * 让扩展重新加载自身（chrome.runtime.reload）。开发期改完扩展代码后用它生效，
  * 免去手动点 chrome://extensions 的重载按钮（那条路的自动化点击实测不可靠）。
  * 回执在重启前发出，所以这里通常能拿到结果；连接随后会短暂断开再重连。
  */
 export function reloadExtension(timeoutMs = 10000) {
-  return new Promise((resolve, reject) => {
-    if (!isConnected()) {
-      reject(new Error('No extension connected. Make sure the Chrome extension is running and connected.'));
-      return;
-    }
-    const id = nextMessageId++;
-    const timer = setTimeout(() => {
-      pendingRequests.delete(id);
-      reject(new Error(`Extension reload timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    pendingRequests.set(id, { resolve, reject, timer, tool: 'extension/reload' });
-    try {
-      extensionWs.send(JSON.stringify({ id, method: 'extension/reload' }));
-    } catch (err) {
-      pendingRequests.delete(id);
-      clearTimeout(timer);
-      reject(err);
-    }
-  });
+  return sendToExtension('extension/reload', {}, timeoutMs);
 }

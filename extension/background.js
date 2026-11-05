@@ -1179,23 +1179,28 @@ async function navigateImpl({tabId, url, force=false}) {
 
 function waitForLoad(tabId, timeoutMs) {
   return new Promise((resolve) => {
-    // 先检查是否已经 complete（避免错过已完成的导航）
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve(ok);
+    };
+    function listener(updatedTabId, info) {
+      if (updatedTabId !== tabId || info.status !== 'complete') return;
+      finish(true);
+    }
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    // 先注册监听、再查状态，关闭 TOCTOU 窗口：
+    // - 导航在注册前就完成 → 下面的 get 查到 status==='complete'
+    // - 在注册后完成 → listener 捕获
+    // 旧实现先 get 再 addListener，两步之间完成的导航两头落空（事件已发但没监听、
+    // get 又已返回 loading），只能等超时误报 "still loading"。
+    chrome.tabs.onUpdated.addListener(listener);
     chrome.tabs.get(tabId).then(tab => {
-      if (tab.status === 'complete') { resolve(true); return; }
-
-      const timer = setTimeout(() => {
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve(false);
-      }, timeoutMs);
-
-      function listener(updatedTabId, info) {
-        if (updatedTabId !== tabId || info.status !== 'complete') return;
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve(true);
-      }
-      chrome.tabs.onUpdated.addListener(listener);
-    }).catch(() => resolve(false));
+      if (tab.status === 'complete') finish(true);
+    }).catch(() => finish(false));
   });
 }
 
@@ -1421,15 +1426,21 @@ async function toolState() {
   if (!tab) return err('No active tab in the current window');
   const tabId = tab.id;
   const buf = tabBuf(tabId);
+  // 真实 frame 数走 webNavigation（本地 API，不需 CDP）；受限页面拿不到时为 null。
+  // frameContexts 是 CDP 的 Runtime 执行上下文跟踪，未 attach debugger 时恒为 0，
+  // 语义与"页面 frame 数"完全不同，故单独命名为 trackedContexts 而非混作 frames。
+  const frames = await chrome.webNavigation.getAllFrames({ tabId })
+    .then((list) => (Array.isArray(list) ? list.length : null)).catch(() => null);
   return ok([{ type: 'text', text: JSON.stringify({
     activeTabId: tabId,
     url: tab.url || '',
     title: tab.title || '',
-    frames: frameContexts.get(tabId)?.length ?? 0,
+    frames,
+    trackedContexts: frameContexts.get(tabId)?.length ?? 0,
     pendingDialogs: (buf.dialogs || []).filter(d => !d.answered).length,
     networkBuffered: buf.network.size(),
     consoleErrors: buf.console.filter(m => m.type === 'error').length,
-    interceptRules: interceptStore.isActive(tabId),
+    interceptActive: interceptStore.isActive(tabId),
   }) }]);
 }
 
@@ -1875,6 +1886,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
   shotScale.delete(tabId);
   cdpReady.delete(tabId);
   frameContexts.delete(tabId);
+  dialogModes.delete(tabId); // 与其余状态容器一同回收，避免长会话下无限增长
 });
 
 chrome.tabs.onUpdated.addListener((tabId, info) => {

@@ -87,9 +87,23 @@ export function clipUrl(url, max) {
   const str = wellFormed(String(url ?? ''));
   if (str.length <= max) return str;
   let end = max;
-  // 回退出 %XX 序列中间：末三位若是 %XX 或 %X 形态，退到 % 之前
+  // 回退出 %XX 序列中间：末两位若构成 % 或 %X 形态，退到 % 之前
   const tail = str.slice(Math.max(0, end - 2), end);
   const pct = tail.lastIndexOf('%');
   if (pct !== -1 && tail.length - pct < 3) end -= tail.length - pct;
   return safeSlice(str.slice(0, end), end);
+}
+
+/**
+ * 大字符串分块转 base64（UTF-8 字节）。
+ * 分块 0x8000 是必需的：String.fromCharCode.apply 一次传几十万元素会栈溢出。
+ * 供 network_detail 的响应体落盘（x-file）与 intercept 的 Mock 响应体共用。
+ */
+export function utf8ToBase64(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
 }

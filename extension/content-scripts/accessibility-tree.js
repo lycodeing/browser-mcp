@@ -150,8 +150,17 @@
       const ctx = { filter, maxLevel: maxDepth, maxChars, lines: [], chars: 0, full: false };
       walk(root || document.body, 0, 0, ctx, false);
       let tree = ctx.lines.join('\n');
-      if (tree.length > maxChars) tree = tree.slice(0, tree.lastIndexOf('\n', maxChars));
-      return { tree, elementCount: ctx.lines.length, truncated: ctx.full };
+      let elementCount = ctx.lines.length;
+      // 二次防御性截断：ctx.chars 的行内计数与实际 join 长度可能有细微出入，
+      // 万一仍超预算就在行边界切掉尾部。截断后 elementCount 必须同步为实际行数，
+      // 否则下游按 elementCount 判断"输出了几个元素"会多算被切掉的行。
+      if (tree.length > maxChars) {
+        const cut = tree.lastIndexOf('\n', maxChars);
+        tree = cut > 0 ? tree.slice(0, cut) : ''; // 无换行的单行超长 → 直接清空并标记截断
+        elementCount = tree ? tree.split('\n').length : 0;
+        ctx.full = true;
+      }
+      return { tree, elementCount, truncated: ctx.full };
     },
 
     getElementByRef(ref) {

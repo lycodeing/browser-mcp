@@ -1,5 +1,12 @@
 // intercept 的纯逻辑：规则校验、通配符匹配、规则存储、fulfill 响应构造。不依赖 chrome，便于单测。
 
+// utf8ToBase64 的实现在 lib/text.js（与 network_detail 的响应体落盘共用一份）。
+// 必须先 import 再 re-export：单纯的 `export ... from` 不会建立本地绑定，
+// 而下面的 buildFulfillment 在本模块内部就要调用它。
+import { utf8ToBase64 } from './text.js';
+
+export { utf8ToBase64 };
+
 export const ERROR_REASONS = [
   'Failed', 'Aborted', 'TimedOut', 'AccessDenied', 'ConnectionClosed', 'ConnectionReset', 'ConnectionRefused',
   'ConnectionAborted', 'ConnectionFailed', 'NameNotResolved', 'InternetDisconnected', 'AddressUnreachable',
@@ -222,16 +229,6 @@ export function createInterceptStore() {
 }
 
 // ── 请求与响应 ─────────────────────────────────────────────────────────────────
-
-/** 大字符串分块转 base64，避免 String.fromCharCode.apply 栈溢出 */
-export function utf8ToBase64(text) {
-  const bytes = new TextEncoder().encode(text);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(bin);
-}
 
 export function headerValue(headers, name) {
   const lower = name.toLowerCase();

@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildMcpServer } from '../src/mcp-server.js';
@@ -507,6 +511,29 @@ test('click 缺 ref 与 coordinate 时被拒绝', async () => {
   assert.equal(res.isError, true);
 });
 
+test('click 的字符串元素 coordinate 数组还原为原生数字（宽松度与 lenientNumberArray 对齐）', async () => {
+  setExtensionWs(fakeWs);
+  received.length = 0;
+  const client = await connectClient();
+  // 模型有时把坐标元素也序列化成字符串：["601","385"]。旧的 tuple 只放行纯数字数组，
+  // 会白白拒掉一次高频调用；对齐后应还原为 [601, 385]。
+  const res = await client.callTool({
+    name: 'click',
+    arguments: { tabId: 7, coordinate: ['601', '385'] },
+  });
+  assert.notEqual(res.isError, true, JSON.stringify(res));
+  assert.deepEqual(received[0].arguments.coordinate, [601, 385]);
+});
+
+test('click 的 coordinate 长度错误或非法元素被拒绝', async () => {
+  setExtensionWs(fakeWs);
+  const client = await connectClient();
+  const tooLong = await client.callTool({ name: 'click', arguments: { tabId: 7, coordinate: [601, 385, 999] } });
+  assert.equal(tooLong.isError, true, '三元组不应通过 length(2) 校验');
+  const badEl = await client.callTool({ name: 'click', arguments: { tabId: 7, coordinate: ['abc', 385] } });
+  assert.equal(badEl.isError, true, '非数字元素应被拒');
+});
+
 test('sleep 的字符串秒数还原为原生类型，越界被拒绝', async () => {
   setExtensionWs(fakeWs);
   received.length = 0;
@@ -551,4 +578,23 @@ test('所有带必填 tabId 的工具公布 tabId 指引描述', async () => {
       `${t.name} 的 tabId 描述应包含 tabs_list 指引: ${desc.slice(0, 120)}`,
     );
   }
+});
+
+// 版本单一真源：MCP initialize 握手与 status endpoint 都取自 relay 的 package.json；
+// 扩展侧读不到这个文件，manifest 只能手工同步——用这个测试兜住两侧漂移。
+test('MCP 握手版本与 package.json 一致（单一真源）', async () => {
+  const pkg = createRequire(import.meta.url)('../package.json');
+  const client = await connectClient();
+  // SDK 的 client.serverVersion 来自 initialize 响应
+  assert.equal(client.getServerVersion().version, pkg.version);
+});
+
+test('扩展 manifest 版本与 relay package.json 一致（两侧需手工同步）', () => {
+  const pkg = createRequire(import.meta.url)('../package.json');
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const manifest = JSON.parse(
+    readFileSync(path.join(here, '..', '..', 'extension', 'manifest.json'), 'utf8'),
+  );
+  assert.equal(manifest.version, pkg.version,
+    `extension/manifest.json (${manifest.version}) 与 relay/package.json (${pkg.version}) 版本不一致`);
 });

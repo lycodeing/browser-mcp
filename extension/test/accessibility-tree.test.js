@@ -274,6 +274,34 @@ test('maxDepth 限制层级深度', () => {
   assert.ok(!shallow.includes('最深层'), '浅 maxDepth 应截掉深层元素');
 });
 
+test('elementCount 恒等于实际输出行数（二次截断后也要同步）', () => {
+  const kids = [];
+  for (let i = 0; i < 50; i++) kids.push(new MockElement('button', { text: `按钮${i}` }));
+  const { tree } = fresh(kids);
+  // 不截断：50 行
+  const full = tree.generate('all', 15, 50000);
+  assert.equal(full.elementCount, 50);
+  assert.equal(full.truncated, false);
+  // 截断：elementCount 必须等于 split 后的真实行数，而非截断前的 ctx.lines.length
+  for (const budget of [80, 200, 500, 1200]) {
+    const res = tree.generate('all', 15, budget);
+    const actual = res.tree ? res.tree.split('\n').length : 0;
+    assert.equal(res.elementCount, actual,
+      `预算 ${budget} 时 elementCount(${res.elementCount}) 应等于实际行数(${actual})`);
+    assert.ok(res.tree.length <= budget, `预算 ${budget} 时输出长度应 ≤ 预算`);
+  }
+});
+
+test('无换行的单行超长时清空并标记截断（lastIndexOf 返回 -1 的边界）', () => {
+  // 一个 text 极长、无法在行边界切开的元素：旧实现 slice(0, -1) 会误删末字符
+  const huge = new MockElement('button', { text: 'x'.repeat(300) });
+  const { tree } = fresh([huge]);
+  const res = tree.generate('all', 15, 50);
+  assert.ok(res.tree.length <= 50, '输出不应超过预算');
+  assert.equal(res.truncated, true, '无法容纳时应标记截断');
+  assert.equal(res.elementCount, res.tree ? res.tree.split('\n').length : 0);
+});
+
 test('refId 子树生成：元素不存在时返回错误行而非崩溃', () => {
   const { tree } = fresh([new MockElement('button', { text: 'ok' })]);
   const res = tree.generate('all', 15, 50000, 'ref_404');

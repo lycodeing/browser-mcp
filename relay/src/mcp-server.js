@@ -5,6 +5,7 @@
 
 import express from 'express';
 import { promises as fsp } from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -18,6 +19,10 @@ import {
   lenientNumber as num, lenientBoolean as bool, lenientNumberTuple, lenientNumberArray,
 } from './schema-helpers.js';
 
+// 版本单一真源：MCP initialize 握手与 status endpoint 都从这里取，不再各写一份
+// 字面量（旧实现三处版本号互相漂移，发布提交漏改 package.json 时对不上号）。
+const RELAY_VERSION = createRequire(import.meta.url)('../package.json').version;
+
 // ─── Tool schema helpers ────────────────────────────────────────────────────
 // 所有 schema 在模块加载时创建一次，避免每请求重建
 
@@ -28,9 +33,23 @@ const Region = lenientNumberTuple(4).describe('(x0, y0, x1, y1) rectangle');
 // zod 校验失败时只透出第一个 issue 的 message，所以字符串分支也要挂同样的指引
 const TABID_GUIDANCE = 'tabId must be the numeric Chrome tab id from tabs_list, e.g. 1924551535 — not a UUID or made-up short number';
 
+// 同一概念在 computer 与拆出的专职工具（screenshot/click/save_pdf）之间共享 describe。
+// 旧实现把完整说明只写在 computer 上，专职工具反而简略甚至留空——而模型调用专职工具时
+// 看到的正是那份简略版，关键提示（默认值、坐标基准、图片何时不回上下文）全丢了。
+const DIALOG_DESC = 'JS dialog policy: auto-accept (default), auto-dismiss, or manual via handle_dialog';
+const MAX_DIMENSION_DESC = 'Longest edge of the returned image in px. Default 1280. Image tokens scale with pixel count, so keep it small; coordinates you pass back are in this image\'s pixels';
+const SAVE_TO_IMAGE_DESC = 'Absolute local path to save the image; returns the path instead of the full image. When set, the image is dropped from context unless returnImage:true is passed';
+const RETURN_IMAGE_DESC = 'With saveTo: false to skip returning image data; explicit true keeps the image in context even when saved to disk';
+const COORDINATE_DESC = '(x, y) pixel coordinates; prefer ref when you have one';
+const QUALITY_DESC = 'Screenshot quality: preset or 1-100';
+const FORMAT_DESC = 'Screenshot format. Default jpeg';
+const FULLPAGE_DESC = 'Capture beyond the viewport';
+
 export function lenientTabId() {
+  // int().positive()：Chrome tabId 恒为正整数，1.5 或 -3 下发给扩展只会在
+  // chrome.tabs.get 处报一句语义不明的错，不如在校验层就挡住并给出同样的指引
   return num(
-    z.number({ required_error: TABID_GUIDANCE, invalid_type_error: TABID_GUIDANCE }),
+    z.number({ required_error: TABID_GUIDANCE, invalid_type_error: TABID_GUIDANCE }).int().positive(),
     TABID_GUIDANCE,
   ).describe(TABID_GUIDANCE);
 }
@@ -91,24 +110,24 @@ const SCHEMAS = {
   // computer 的高频动作拆出的顶层工具：模型直接按工具名调用，省去选 action 的一步
   screenshot: {
     tabId: lenientTabId(),
-    format: z.enum(['jpeg', 'webp', 'png']).optional().describe('default jpeg'),
-    quality: z.union([z.enum(['low', 'medium', 'high']), num(z.number().int().min(1).max(100))]).optional(),
-    fullPage: bool().optional(),
-    maxDimension: num(z.number().int().min(400).max(8000)).optional().describe('Longest edge in px, default 1280'),
-    saveTo: z.string().optional(),
-    returnImage: bool().optional(),
+    format: z.enum(['jpeg', 'webp', 'png']).optional().describe(FORMAT_DESC),
+    quality: z.union([z.enum(['low', 'medium', 'high']), num(z.number().int().min(1).max(100))]).optional().describe(QUALITY_DESC),
+    fullPage: bool().optional().describe(FULLPAGE_DESC),
+    maxDimension: num(z.number().int().min(400).max(8000)).optional().describe(MAX_DIMENSION_DESC),
+    saveTo: z.string().optional().describe(SAVE_TO_IMAGE_DESC),
+    returnImage: bool().optional().describe(RETURN_IMAGE_DESC),
     region: Region.optional().describe('Region [x0,y0,x1,y1] in screenshot pixels for detail zoom'),
-    dialog: z.enum(['accept', 'dismiss', 'manual']).optional(),
+    dialog: z.enum(['accept', 'dismiss', 'manual']).optional().describe(DIALOG_DESC),
   },
   // click 必须给 ref 或 coordinate 之一：两者都 optional 时 zod 表达不了互斥必填。
   // buildMcpServer 把 shape 包成 z.object 后统一挂 refine（SDK 的 tool() 只收 raw shape）
   click: {
     tabId: lenientTabId(),
     ref: z.string().optional().describe('Element ref from read_page or find; prefer over coordinate'),
-    coordinate: Coordinate.optional().describe('(x, y) in screenshot pixels if no ref'),
-    button: z.enum(['left', 'right', 'middle']).optional().default('left'),
-    double: bool().optional().default(false).describe('Double-click'),
-    triple: bool().optional().default(false).describe('Triple-click'),
+    coordinate: Coordinate.optional().describe(COORDINATE_DESC + '; in screenshot pixels if no ref'),
+    button: z.enum(['left', 'right', 'middle']).optional().default('left').describe('Mouse button. Default left'),
+    double: bool().optional().default(false).describe('Double-click. Default false'),
+    triple: bool().optional().default(false).describe('Triple-click. Default false'),
     dialog: z.enum(['accept', 'dismiss', 'manual']).optional(),
   },
   sleep: {
@@ -117,15 +136,15 @@ const SCHEMAS = {
   },
   read_page: {
     tabId: lenientTabId(),
-    filter: z.enum(['all', 'interactive']).optional().default('all'),
-    depth: num(z.number().min(1).max(50)).optional().default(15),
-    max_chars: num(z.number().min(1000).max(200000)).optional().default(50000),
+    filter: z.enum(['all', 'interactive']).optional().default('all').describe('interactive: inputs/buttons only. Default all'),
+    depth: num(z.number().min(1).max(50)).optional().default(15).describe('Max tree depth. Default 15'),
+    max_chars: num(z.number().min(1000).max(200000)).optional().default(50000).describe('Approximate max characters to return to the model. Default 50000'),
     ref_id: z.string().optional().describe('Focus on a specific element subtree'),
   },
   find: {
     tabId: lenientTabId(),
     query: z.string().describe('Keywords matching element text or label'),
-    max_results: num(z.number().min(1).max(100)).optional().default(20),
+    max_results: num(z.number().min(1).max(100)).optional().default(20).describe('Max matches returned. Default 20'),
   },
   form_input: {
     tabId: lenientTabId(),
@@ -155,7 +174,7 @@ const SCHEMAS = {
     tabId: lenientTabId(),
     frameId: num(z.number().int().min(0)).optional().describe('Extract text from this frame only: 0 = main frame (default), f<id> for iframes'),
     allFrames: bool().optional().describe('Merge text from every frame, each section headed by its frame'),
-    max_chars: num(z.number().min(1000).max(200000)).optional().default(50000),
+    max_chars: num(z.number().min(1000).max(200000)).optional().default(50000).describe('Approximate max characters to return to the model. Default 50000'),
   },
   file_upload: {
     tabId: lenientTabId(),
@@ -171,26 +190,25 @@ const SCHEMAS = {
   read_console_messages: {
     tabId: lenientTabId(),
     pattern: z.string().optional().describe('Regex filter for message content'),
-    onlyErrors: bool().optional().default(false),
-    clear: bool().optional().default(false),
-    limit: num(z.number().min(1).max(1000)).optional().default(100),
+    onlyErrors: bool().optional().default(false).describe('Only error-level messages. Default false'),
+    clear: bool().optional().default(false).describe('Clear the buffer after reading. Default false'),
+    limit: num(z.number().min(1).max(1000)).optional().default(100).describe('Max messages returned. Default 100'),
   },
   network_list: {
     tabId: lenientTabId(),
     urlPattern: z.string().optional().describe('Filter by URL substring'),
     method: z.string().optional().describe('HTTP method filter, case-insensitive'),
     status: z.string().optional().describe('"404", "4xx" or "500-599"'),
-    failedOnly: bool().optional().default(false)
-      .describe('Network failures and HTTP status >= 400'),
-    limit: num(z.number().min(1).max(1000)).optional().default(100).describe('Max entries to return'),
+    failedOnly: bool().optional().default(false).describe('Network failures and HTTP status >= 400. Default false'),
+    limit: num(z.number().min(1).max(1000)).optional().default(100).describe('Max entries to return. Default 100'),
     clear: bool().optional().default(false).describe('Clear the buffer after reading (seq is not reset)'),
   },
   network_detail: {
     tabId: lenientTabId(),
     seq: num(z.number().int().min(1)).describe('Request number (#N) from network_list'),
-    bodyLimit: num(z.number().int().min(500).max(200000)).optional().default(20000)
+    bodyLimit: num(z.number().int().min(500).max(200000)).optional().default(20000).describe('Max response body characters returned inline; use saveTo for the full body. Default 20000')
       .describe('Max response body characters returned inline'),
-    rawHeaders: bool().optional().default(false)
+    rawHeaders: bool().optional().default(false).describe('Show authorization/cookie header values as-is instead of masked. Default false')
       .describe('Show authorization/cookie header values as-is instead of masked'),
     saveTo: z.string().optional().describe('Absolute local path to save the full response body'),
   },
@@ -228,20 +246,20 @@ const SCHEMAS = {
     urlPattern: z.string().optional().describe('url: substring the URL must contain'),
     milliseconds: num(z.number().min(100).max(60000)).optional().describe('time: duration in ms'),
     idleMs: num(z.number().min(300).max(10000)).optional().default(750).describe('network_idle: quiet window'),
-    timeoutMs: num(z.number().min(1000).max(120000)).optional().default(15000),
+    timeoutMs: num(z.number().min(1000).max(120000)).optional().default(15000).describe('Max wait in milliseconds. Default 15000'),
   },
   handle_dialog: {
     tabId: lenientTabId(),
-    accept: bool().optional().default(true).describe('true=accept/OK, false=dismiss/cancel'),
+    accept: bool().optional().default(true).describe('true=accept/OK, false=dismiss/cancel. Default true'),
     promptText: z.string().optional().describe('Text for prompt() dialogs'),
   },
   save_pdf: {
     tabId: lenientTabId(),
     saveTo: z.string().describe('Absolute local path to save the PDF'),
-    paperFormat: z.enum(['Letter','Legal','Tabloid','Ledger','A0','A1','A2','A3','A4','A5','A6']).optional().default('A4'),
-    landscape: bool().optional().default(false),
-    printBackground: bool().optional().default(true),
-    scale: num(z.number().min(0.1).max(2)).optional().default(1),
+    paperFormat: z.enum(['Letter','Legal','Tabloid','Ledger','A0','A1','A2','A3','A4','A5','A6']).optional().default('A4').describe('Paper size. Default A4'),
+    landscape: bool().optional().default(false).describe('Landscape orientation. Default false'),
+    printBackground: bool().optional().default(true).describe('Print background graphics. Default true'),
+    scale: num(z.number().min(0.1).max(2)).optional().default(1).describe('Page scale 0.1-2. Default 1'),
   },
   cookies: {
     action: z.enum(['get', 'set', 'remove', 'clear']).describe('Cookie operation'),
@@ -262,7 +280,7 @@ const SCHEMAS = {
     action: z.enum(['list', 'wait', 'erase']).describe('Download operation'),
     urlFilter: z.string().optional().describe('Filter by URL substring'),
     downloadId: num().optional().describe('wait/erase: specific download ID'),
-    timeoutMs: num(z.number().min(1000).max(600000)).optional().default(120000)
+    timeoutMs: num(z.number().min(1000).max(600000)).optional().default(120000).describe('Max tracing duration in milliseconds. Default 120000')
       .describe('wait: give up if not complete'),
   },
   performance: {
@@ -299,7 +317,7 @@ const SCHEMAS = {
     area: z.enum(['local', 'session']).optional().describe('list/get/set/remove/clear: which storage, default local'),
     key: z.string().optional().describe('get/set/remove: key'),
     value: z.string().optional().describe('set: value (strings only; JSON.stringify objects first)'),
-    maxChars: num(z.number().int().min(100).max(200000)).optional().default(2000)
+    maxChars: num(z.number().int().min(100).max(200000)).optional().default(2000).describe('get: max characters of the value returned inline. Default 2000')
       .describe('get: max characters of the value returned inline'),
   },
   intercept_add: {
@@ -326,32 +344,33 @@ const SCHEMAS = {
     ruleId: z.string().optional().describe('Rule id from intercept_list; omit to remove all rules and turn interception off'),
   },
   // ─── 录制工具集：录制/回放/管理用户操作流程 ─────────────────────────────────
+  // 参数 describe 与其余工具统一用英文（模型消费的 API 表面），代码注释保持中文。
   record_start: {
     tabId: lenientTabId(),
-    captureGif: bool().optional().default(true).describe('同时截图用于 GIF 导出'),
+    captureGif: bool().optional().default(true).describe('Capture a screenshot per event for GIF export. Default true'),
   },
   record_stop: {
     tabId: lenientTabId(),
-    name: z.string().min(1).max(60).optional().describe('流程名，给了就自动保存'),
-    saveTo: z.string().optional().describe('自定义 JSON 保存路径'),
+    name: z.string().min(1).max(60).optional().describe('Flow name; when given the recording is saved to ~/.browser-mcp/flows/<name>.json. Default: not saved, steps are only returned'),
+    saveTo: z.string().optional().describe('Absolute file path to also copy the flow JSON to (must be absolute)'),
   },
   record_list: {},
   record_run: {
     tabId: lenientTabId(),
-    name: z.string().min(1).describe('要回放的流程名'),
-    strict: bool().optional().default(true).describe('单步失败是否中断'),
-    stepDelayMs: num(z.number().min(0).max(5000)).optional().default(300),
+    name: z.string().min(1).describe('Name of the saved flow to replay'),
+    strict: bool().optional().default(true).describe('Stop at the first failing step. Default true; false skips failures and continues'),
+    stepDelayMs: num(z.number().min(0).max(5000)).optional().default(300).describe('Delay between steps in milliseconds. Default 300, max 5000'),
   },
   record_delete: {
-    name: z.string().min(1).describe('要删除的流程名'),
+    name: z.string().min(1).describe('Name of the flow to delete'),
   },
   record_export_gif: {
-    name: z.string().min(1),
-    saveTo: z.string().optional().describe('GIF 保存路径，默认 flows/ 下已存在'),
+    name: z.string().min(1).describe('Flow name'),
+    saveTo: z.string().optional().describe('Absolute destination DIRECTORY (exported as <flow>.gif there). Default: the flows directory, where the original already lives'),
   },
   record_export_json: {
-    name: z.string().min(1),
-    saveTo: z.string().optional(),
+    name: z.string().min(1).describe('Flow name'),
+    saveTo: z.string().optional().describe('Absolute destination DIRECTORY (exported as <flow>.json there). Default: the flows directory, where the original already lives'),
   },
   state: {},
 };
@@ -461,7 +480,7 @@ const SHAPE_REFINEMENTS = {
 export function buildMcpServer() {
   const server = new McpServer({
     name: 'browser-mcp',
-    version: '2.4.0',
+    version: RELAY_VERSION,
   });
 
   for (const [name, schema] of Object.entries(SCHEMAS)) {
@@ -720,7 +739,9 @@ async function relay(tool, args) {
     }
     return stripXFile(out);
   }
-  return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+  // 扩展可能回 {id} 而不带 result（bridge 会 resolve undefined），JSON.stringify(undefined)
+  // 返回 undefined 而非字符串，会让 content item 的 text 非字符串、SDK 序列化失败。
+  return { content: [{ type: 'text', text: JSON.stringify(result ?? null) }] };
 }
 
 /**
@@ -780,11 +801,23 @@ async function handleRecordLocal(tool, args) {
   }
 }
 
-/** export 的 saveTo 参数可以是目录（推荐）或文件路径；目录时导出文件用流程名 */
+/**
+ * export 的 saveTo 是**目录**：导出文件名始终用流程名（<流程名>.gif / .json），
+ * 因为 flows-store 按流程名落盘、无法保留调用方指定的任意文件名。
+ * 未指定时导出到 flows 目录本身（那里已有原件，等价于告知用户原件位置），
+ * 不再默认写用户主目录——脚本产物散落在 ~ 里对运营用户是困扰。
+ * 传入看起来像文件路径的值时明确报错，避免"我给了名字却被忽略"的困惑。
+ */
 function exportDestDir(saveTo) {
-  if (!saveTo) return os.homedir(); // 未指定时导出到用户主目录（flows/ 下已有原件）
-  if (!path.isAbsolute(saveTo)) throw new Error('saveTo must be an absolute path');
-  return saveTo.endsWith('.json') || saveTo.endsWith('.gif') ? path.dirname(saveTo) : saveTo;
+  if (!saveTo) return flowsStore.getFlowsDir();
+  if (!path.isAbsolute(saveTo)) throw new Error('saveTo must be an absolute directory path');
+  if (saveTo.endsWith('.json') || saveTo.endsWith('.gif')) {
+    throw new Error(
+      `saveTo must be a directory, not a file path: exported files are always named <flow>.${saveTo.endsWith('.gif') ? 'gif' : 'json'}. `
+      + `Pass ${JSON.stringify(path.dirname(saveTo))} instead.`,
+    );
+  }
+  return saveTo;
 }
 
 /** record_stop 的 saveFlow 载荷落盘：合成 GIF（帧存在时）+ 写 JSON */
@@ -793,11 +826,11 @@ async function saveFlowFromResult(saveFlow, customSaveTo) {
   if (!name) throw new Error('saveFlow payload missing name');
   if (!flow || !Array.isArray(flow.steps)) throw new Error('saveFlow payload missing steps');
 
+  // GIF 在内存里编码后交给 flowsStore.saveFlow 唯一落盘：旧实现先 composeGif 写一遍
+  // 再 readFile 读回，saveFlow 又把同一 buffer 写同一路径，白做一次磁盘往返。
   let gifBuffer = null;
   if (Array.isArray(frames) && frames.length > 0) {
-    const gifPath = path.join(flowsStore.getFlowsDir(), `${flowsStore.sanitizeName(name)}.gif`);
-    await gifComposer.composeGif(frames, gifPath);
-    gifBuffer = await fsp.readFile(gifPath);
+    gifBuffer = await gifComposer.composeGifBuffer(frames);
   }
   const saved = await flowsStore.saveFlow(name, flow, gifBuffer);
   if (customSaveTo) {
@@ -880,7 +913,7 @@ export function startMcpServer(port = 3000) {
     const info = getExtensionInfo();
     res.json({
       service: 'browser-mcp-relay',
-      version: '2.4.0',
+      version: RELAY_VERSION,
       extension: info,
     });
   });
@@ -920,8 +953,18 @@ export function startMcpServer(port = 3000) {
     }
   });
 
-  app.listen(port, '127.0.0.1', () => {
+  const server = app.listen(port, '127.0.0.1', () => {
     console.log(`[Relay] MCP HTTP server listening on http://127.0.0.1:${port}/mcp`);
+  });
+
+  // 端口被占（常见：上一个 relay 没退干净）时给可操作的指引，而不是抛裸 EADDRINUSE 堆栈
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[Relay] Port ${port} is already in use — another relay is probably still running.`);
+      console.error(`  Stop it, or start this one on a different port: MCP_PORT=${port + 1} npm start`);
+    } else {
+      console.error('[Relay] MCP HTTP server error:', err.message);
+    }
   });
 
   return app;
