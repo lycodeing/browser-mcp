@@ -57,7 +57,7 @@ Relay 对 AI 一侧暴露 MCP 端点，对浏览器一侧运行 WebSocket 服务
 | `record_start` | 开始录制。`captureGif` 默认 true，同步截图用于 GIF 导出 |
 | `record_stop` | 停止录制。给 `name` 自动保存到 `~/.browser-mcp/flows/<name>.json` 并合成 GIF；返回步骤 JSON 预览 |
 | `record_list` | 列出所有已保存的流程（名字、步骤数、GIF 大小、录制时间） |
-| `record_run` | 按名回放。`strict` 默认 true（单步失败即停）；`stepDelayMs` 默认 300（节流避免反爬） |
+| `record_run` | 按名回放。`strict` 默认 true（单步失败即停）；`stepDelayMs` 默认 300（节流避免反爬）；`variables` 注入录制时留下的 `{{placeholder}}`（如密码，凭据不落盘） |
 | `record_delete` | 删除流程（同时删 .json 和 .gif） |
 | `record_export_gif` | 单独导出 GIF 到自定义路径（文件丢失或要重新出） |
 | `record_export_json` | 单独导出 JSON 到自定义路径 |
@@ -78,7 +78,7 @@ Relay 对 AI 一侧暴露 MCP 端点，对浏览器一侧运行 WebSocket 服务
 | `form_input` | 填写单个 input / select / textarea / contenteditable |
 | `form_input_multi` | 一次填写多个字段（最多 20 个），第一个失败即停止并报告 |
 | `navigate` | 跳转 URL、前进后退、处理 `beforeunload` |
-| `get_page_text` | 提取页面正文纯文本；默认主 frame，`frameId` 定向提取某个 iframe，`allFrames:true` 合并所有 frame（各段带 frame 标头，总量受 `max_chars` 约束） |
+| `get_page_text` | 提取页面正文纯文本；默认主 frame，`frameId` 定向提取某个 iframe，`allFrames:true` 合并所有 frame（各段带 frame 标头，总量受 `max_chars` 约束）。长文可分页：返回 `next_start_char`，下次传 `start_from_char` 续读 |
 | `file_upload` | 把本地文件上传到页面的文件选择器；`ref` 与 `triggerRef` 都支持 iframe 的 ref（如 `f3.ref_7`） |
 | `wait_for` | 等待元素出现或消失、URL 变化、网络空闲或固定时长，替代盲等 |
 | `handle_dialog` | 应答 alert / confirm / prompt，配合 `dialog:"manual"` 使用 |
