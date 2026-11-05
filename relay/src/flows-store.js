@@ -3,7 +3,7 @@
  * 录制流程的本地文件存储：~/.browser-mcp/flows/<name>.json + <name>.gif
  *
  * JSON 结构由扩展侧生成，relay 只负责落盘与检索；GIF 为录制时抓帧的合成产物。
- * name 仅允许中文/字母/数字/下划线/连字符，其余字符替换为 _，防止路径逃逸。
+ * name 保留 Unicode 字母数字加下划线/连字符，其余字符替换为 _，防止路径逃逸。
  */
 
 import { promises as fsp } from 'node:fs';
@@ -12,6 +12,9 @@ import path from 'node:path';
 
 /** 默认存储目录；测试可通过 setFlowsDir 注入临时目录 */
 let flowsDir = path.join(os.homedir(), '.browser-mcp', 'flows');
+
+/** 当前支持的流程 JSON 格式版本；扩展侧录制产物写入同一版本号 */
+export const FLOW_VERSION = 1;
 
 export function getFlowsDir() {
   return flowsDir;
@@ -22,11 +25,17 @@ export function setFlowsDir(dir) {
   flowsDir = dir;
 }
 
-/** 文件名安全化：中文/字母/数字/下划线/连字符之外全部替换为 _ */
+/**
+ * 文件名安全化：保留所有 Unicode 字母与数字（汉字/假名/谚文/拉丁重音字母等）
+ * 加下划线与连字符，其余字符替换为 _，防止路径逃逸。
+ * \p{L}\p{N} 天然不含 / \ : * ? " < > | 等文件系统危险字符，安全性不降级；
+ * 只放行汉字的旧白名单会让日文「ログイン」这类纯假名流程名整体退化为兜底值
+ * "flow"，导致不同流程静默互相覆盖同一文件。
+ */
 export function sanitizeName(name) {
   return String(name)
     .trim()
-    .replace(/[^\p{Script=Han}A-Za-z0-9_-]/gu, '_')
+    .replace(/[^\p{L}\p{N}_-]/gu, '_')
     .replace(/^_+|_+$/g, '') || 'flow';
 }
 
@@ -41,11 +50,13 @@ function gifPath(name) {
 /**
  * 保存流程：写 JSON（含录制元信息）与可选的 GIF。
  * gifBuffer 为空（未开启 GIF 抓帧）时跳过 GIF 文件。
+ * version 缺省时补上当前版本，保证 loadFlow 的兼容判据对每个文件都成立。
  */
 export async function saveFlow(name, json, gifBuffer) {
   const safe = sanitizeName(name);
   await fsp.mkdir(flowsDir, { recursive: true });
-  await fsp.writeFile(jsonPath(safe), JSON.stringify(json, null, 2), 'utf8');
+  const payload = { version: FLOW_VERSION, ...json };
+  await fsp.writeFile(jsonPath(safe), JSON.stringify(payload, null, 2), 'utf8');
   if (gifBuffer && gifBuffer.length > 0) {
     await fsp.writeFile(gifPath(safe), gifBuffer);
   }
@@ -91,20 +102,40 @@ export async function listFlows() {
   return flows;
 }
 
-/** 读取单个流程的完整 JSON；不存在时抛错 */
+/**
+ * 读取单个流程的完整 JSON；不存在时抛错。
+ * version 是步骤 schema 变更时的兼容判据：高于当前支持版本的文件明确拒绝并说明原因，
+ * 而不是等到回放时才在某个步骤上炸掉。缺省 version 视为 1（早期录制文件的兼容）。
+ */
 export async function loadFlow(name) {
   const raw = await fsp.readFile(jsonPath(name), 'utf8');
-  return JSON.parse(raw);
+  const json = JSON.parse(raw);
+  const version = json?.version ?? 1;
+  if (typeof version !== 'number' || version > FLOW_VERSION) {
+    throw Object.assign(
+      new Error(`Flow "${sanitizeName(name)}" uses format version ${version}, this relay supports up to ${FLOW_VERSION}`),
+      { code: 'FLOW_VERSION_UNSUPPORTED' },
+    );
+  }
+  return json;
 }
 
-/** 删除流程的 .json 与 .gif；GIF 不存在不算失败 */
+/**
+ * 删除流程的 .json 与 .gif。返回 true 表示确实删除了文件，false 表示流程不存在。
+ * 不存在的流程不算错误——调用方据此给用户"未找到"而非"删除失败"的提示。
+ */
 export async function deleteFlow(name) {
   const safe = sanitizeName(name);
-  await fsp.unlink(jsonPath(safe));
+  try {
+    await fsp.unlink(jsonPath(safe));
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
   try {
     await fsp.unlink(gifPath(safe));
-  } catch { /* 无 GIF 时静默 */ }
-  return { name: safe, deleted: true };
+  } catch { /* 无 GIF 时静默（captureGif:false 或旧版本录制） */ }
+  return true;
 }
 
 /**

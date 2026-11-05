@@ -92,38 +92,51 @@ export function createPageTools({ chrome, ok, err, ensureCdp, ensureCs, runInRef
     const tabId = args.tabId;
     if (!tabId) return err('tabId required');
     const maxChars = args.max_chars || 50000;
+    // 续读游标：上次返回的 next_start_char。用于长正文分段读（比一次加大 max_chars 更省 token）
+    const startFrom = Number.isInteger(args.start_from_char) ? args.start_from_char : 0;
     if (args.allFrames && args.frameId !== undefined) {
       return err('Pass either frameId (one frame) or allFrames:true (merge every frame), not both');
     }
+    if (args.allFrames && startFrom > 0) {
+      return err('start_from_char only applies to a single frame (pass frameId or omit allFrames)');
+    }
     await ensureCs(tabId);
 
-    const pageFunc = (max) => {
+    const pageFunc = (max, from) => {
       const b = globalThis.__pageBridge;
-      return b ? b.getPageText(max) : { error: 'Page bridge not available' };
+      return b ? b.getPageText(max, from) : { error: 'Page bridge not available' };
     };
 
     if (args.allFrames) {
       const results = await chrome.scripting.executeScript({
-        target: { tabId, allFrames: true }, func: pageFunc, args: [maxChars],
+        target: { tabId, allFrames: true }, func: pageFunc, args: [maxChars, 0],
       });
       const frames = results.filter((r) => r.result && !r.result.error).map((r) => ({ frameId: r.frameId, ...r.result }));
       const merged = mergeFrameTexts(frames, maxChars);
       if (!merged.frameCount) return err(results[0]?.result?.error || 'No text content found in any frame');
-      const trunc = merged.truncated ? '\n(truncated — increase max_chars or use frameId)' : '';
+      const trunc = merged.truncated ? '\n(truncated — increase max_chars, use allFrames:false + start_from_char to continue, or narrow with frameId)' : '';
       return ok([{ type: 'text', text: `${merged.body}\n(${merged.frameCount} frame${merged.frameCount === 1 ? '' : 's'} merged)${trunc}` }]);
     }
 
     const frameId = Number.isInteger(args.frameId) ? args.frameId : 0;
     if (args.frameId !== undefined && !Number.isInteger(args.frameId)) return err('frameId must be an integer');
     const results = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] }, func: pageFunc, args: [maxChars],
+      target: { tabId, frameIds: [frameId] }, func: pageFunc, args: [maxChars, startFrom],
     });
     const res = results[0]?.result;
     if (!res || res.error) {
       return err(res?.error === 'Page bridge not available' ? 'Page bridge not available' : frameNotFound(frameId));
     }
     const { text } = formatSingleFrameText({ ...res, frameId });
-    return ok([{ type: 'text', text }]);
+    // 续读游标：告诉模型还有多少、从哪儿接着读，而不是让它猜是否被截断
+    let tail = '';
+    if (res.next_start_char != null) {
+      tail = `\n\n[...continued: showing chars ${startFrom}–${res.next_start_char} of ${res.totalChars}. `
+        + `Call get_page_text again with start_from_char:${res.next_start_char} to read on.]`;
+    } else if (res.totalChars != null) {
+      tail = `\n\n[end of text: ${res.totalChars} chars total]`;
+    }
+    return ok([{ type: 'text', text: text + tail }]);
   }
 
   // ── file_upload ──────────────────────────────────────────────────────────────

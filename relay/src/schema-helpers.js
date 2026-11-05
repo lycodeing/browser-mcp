@@ -45,10 +45,20 @@ export function lenientBoolean() {
   return z.union([z.boolean(), z.enum(['true', 'false'])]).transform((v) => v === true || v === 'true');
 }
 
-/** 定长数字数组，接受 [x, y] 或其 JSON 字符串 "[x, y]" */
+/**
+ * 定长数字数组，接受 [x, y]、["x","y"]（字符串元素）或其 JSON 字符串 "[x, y]"。
+ * 三种形态都要放行：coordinate/region 是高频参数，模型有时会把数组元素序列化成
+ * 字符串（["601","385"]）——旧的只放行纯数字数组，会与 lenientNumberArray 的宽松度
+ * 不一致并白白拒掉一次调用。转换后统一收紧为 length 个数字。
+ */
 export function lenientNumberTuple(length) {
   const base = z.array(z.number()).length(length);
-  return z.union([base, parseJsonArray()]).pipe(base);
+  const fromItems = z.array(z.union([z.number(), z.string().regex(NUMERIC)]))
+    .length(length)
+    .transform((items) => items.map(Number));
+  // parseJsonArray().pipe(fromItems)：JSON 字符串里的元素也可能是字符串（'["601","385"]'），
+  // 解析后同样过一遍元素转换，与 lenientNumberArray 的宽松度保持一致
+  return z.union([base, fromItems, parseJsonArray().pipe(fromItems)]).pipe(base);
 }
 
 /** 不定长整数数组，接受 [1,2]、["1","2"] 或其 JSON 字符串 "[1, 2]"，最终收紧为非空、≤50 的整数数组 */

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "browser-mcp",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Browser automation bridge for ZCode / Claude Code via MCP",
   "permissions": [
     "debugger",
@@ -12,7 +12,8 @@
     "alarms",
     "windows",
     "cookies",
-    "downloads"
+    "downloads",
+    "webNavigation"
   ],
   "host_permissions": [
     "<all_urls>"

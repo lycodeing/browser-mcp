@@ -54,15 +54,29 @@ async function decodeFrame(dataUrl, targetWidth) {
   return { data: img.bitmap.data, width: img.bitmap.width, height: img.bitmap.height };
 }
 
+/**
+ * 批量解码：先解首帧拿原始宽度，据此定统一宽度后再解其余帧。
+ * 首帧只解一次——旧实现为测宽解一遍、循环里再解一遍，帧多时是可观的重复开销。
+ */
+async function decodeAllFrames(frames, maxWidth) {
+  const first = await decodeFrame(frames[0].dataUrl);
+  const targetWidth = Math.min(first.width, maxWidth);
+  const decoded = [targetWidth < first.width ? await decodeFrame(frames[0].dataUrl, targetWidth) : first];
+  for (let i = 1; i < frames.length; i++) {
+    decoded.push(await decodeFrame(frames[i].dataUrl, targetWidth));
+  }
+  return decoded;
+}
+
 /** 编码一批已解码的帧；返回 Buffer。帧尺寸以第一帧为准，后续帧不齐时以左上角裁掉多余部分。 */
 function encodeFrames(decoded, delays) {
   const { width, height } = decoded[0];
   const encoder = new GIFEncoder(width, height);
   encoder.start();
+  encoder.setQuality(10); // 全程固定，无需逐帧重设
   // 逐帧设置间隔：gif-encoder-2 支持 addFrame 前改 delay
   for (let i = 0; i < decoded.length; i++) {
     encoder.setDelay(delays[i]);
-    encoder.setQuality(10);
     encoder.addFrame(decoded[i].data);
   }
   encoder.finish();
@@ -70,16 +84,13 @@ function encodeFrames(decoded, delays) {
 }
 
 /**
- * 合成 GIF：frames = [{ dataUrl, capturedAt?, delayMs? }]，delayMs 显式给出时优先。
- * 写入 outputPath，返回最终文件大小（字节）。
+ * 合成 GIF 字节：frames = [{ dataUrl, capturedAt?, delayMs? }]，delayMs 显式给出时优先。
+ * 返回编码后的 Buffer，不落盘——由调用方决定唯一写盘处，避免同一文件被写两遍。
  * 空帧列表是调用方（扩展）的协议错误，直接抛出。
  */
-export async function composeGif(frames, outputPath) {
+export async function composeGifBuffer(frames) {
   if (!Array.isArray(frames) || frames.length === 0) {
     throw new Error('composeGif requires at least one frame');
-  }
-  if (typeof outputPath !== 'string' || !outputPath) {
-    throw new Error('composeGif requires an output path');
   }
 
   // 显式 delayMs 优先，否则用 capturedAt 差值
@@ -91,23 +102,27 @@ export async function composeGif(frames, outputPath) {
   });
 
   // 第一遍：原尺寸编码（帧宽 > 1280 时直接先缩到 1280，控制编码耗时）
-  const firstWidth = Math.min(
-    (await decodeFrame(frames[0].dataUrl)).width,
-    1280,
-  );
-  let decoded = [];
-  for (const f of frames) decoded.push(await decodeFrame(f.dataUrl, firstWidth));
+  let decoded = await decodeAllFrames(frames, 1280);
   let out = encodeFrames(decoded, delays);
 
   // 超过 3MB 降到 720px 宽重试
   if (out.length > MAX_GIF_BYTES) {
-    decoded = [];
-    for (const f of frames) decoded.push(await decodeFrame(f.dataUrl, RETRY_WIDTH));
+    decoded = await decodeAllFrames(frames, RETRY_WIDTH);
     out = encodeFrames(decoded, delays);
   }
+  return out;
+}
 
-  const dir = path.dirname(outputPath);
-  await fsp.mkdir(dir, { recursive: true });
+/**
+ * 合成 GIF 并写入 outputPath，返回最终文件大小（字节）。
+ * 便捷封装：需要自己控制落盘（如与 flows-store.saveFlow 合并写盘）时用 composeGifBuffer。
+ */
+export async function composeGif(frames, outputPath) {
+  if (typeof outputPath !== 'string' || !outputPath) {
+    throw new Error('composeGif requires an output path');
+  }
+  const out = await composeGifBuffer(frames);
+  await fsp.mkdir(path.dirname(outputPath), { recursive: true });
   await fsp.writeFile(outputPath, out);
   return out.length;
 }

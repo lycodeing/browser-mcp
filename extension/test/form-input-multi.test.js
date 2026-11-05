@@ -37,6 +37,11 @@ function loadFormTools({ frameResults } = {}) {
     return m ? { frameId: Number(m[1] || 0), ref: m[2] } : null;
   };
   const refNotFound = (refStr) => `Element not found: ${refStr}`;
+  // S1 的 ref 失效原因查询：测试里恒返回 null（无原因），走通用文案。
+  // 注：本文件用「截源码 + new Function 求值」的方式测 background 内部函数，
+  // 每加一个跨函数依赖都要在这里补替身——这正是 B22 要模块化掉的技术债。
+  const explainRefFailure = async () => null;
+  const refFailureMessage = (refStr, reason) => refNotFound(refStr);
   const calls = [];
   const runInRefFrame = async (tabId, parsed, func, args) => {
     calls.push({ tabId, frameId: parsed.frameId, ref: parsed.ref, value: args[1] });
@@ -46,9 +51,13 @@ function loadFormTools({ frameResults } = {}) {
 
   const factory = new Function(
     'parseRef', 'refNotFound', 'ensureCs', 'runInRefFrame', 'ok', 'err',
+    'explainRefFailure', 'refFailureMessage',
     `${body}\nreturn { setFieldValue, toolFormInput, toolFormInputMulti };`,
   );
-  return { tools: factory(parseRef, refNotFound, ensureCs, runInRefFrame, ok, err), calls };
+  return {
+    tools: factory(parseRef, refNotFound, ensureCs, runInRefFrame, ok, err, explainRefFailure, refFailureMessage),
+    calls,
+  };
 }
 
 test('全部成功：逐个按序设置并返回 Set N fields', async () => {

@@ -1,5 +1,7 @@
 // 网络请求缓冲与格式化的纯逻辑。只存元数据和头，响应体按需向浏览器取。
 
+import { safeSlice, wellFormed } from './text.js';
+
 const SENSITIVE_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie']);
 const POST_DATA_KEEP = 8 * 1024;
 
@@ -66,7 +68,7 @@ export function createNetworkStore({ capacity = 1000 } = {}) {
         status: null, statusText: '', mimeType: '',
         requestHeaders: req.headers || {},
         responseHeaders: null,
-        postData: typeof req.postData === 'string' ? req.postData.slice(0, POST_DATA_KEEP) : null,
+        postData: typeof req.postData === 'string' ? safeSlice(req.postData, POST_DATA_KEEP) : null,
         hasPostData: !!req.hasPostData || typeof req.postData === 'string',
         finished: false, durationMs: null, encodedBytes: null,
         failed: null,
@@ -181,9 +183,14 @@ export function formatList(items, { total, label = '' } = {}) {
   return `${head}\n\n${lines.join('\n')}`;
 }
 
+// 响应体/请求体的展示截断。more 报告被截掉的字符数，供调用方给出「还有 N 字符，
+// 用 saveTo 取全量」的提示。码点安全：正文里的 emoji、CJK 扩展 B 字符落在截断点
+// 时回退一位，不留半个代理对（否则 UTF-8 编码后变 U+FFFD 污染输出）。
 export function truncateText(text, limit) {
-  if (text.length <= limit) return { text, truncated: false, more: 0 };
-  return { text: text.slice(0, limit), truncated: true, more: text.length - limit };
+  const safe = wellFormed(text);
+  if (safe.length <= limit) return { text: safe, truncated: false, more: 0 };
+  const cut = safeSlice(safe, limit);
+  return { text: cut, truncated: true, more: safe.length - cut.length };
 }
 
 /** body: 响应体展示段；postBody: 请求体展示段（均已由调用方处理好，可为空） */

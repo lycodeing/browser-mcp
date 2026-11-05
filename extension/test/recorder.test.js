@@ -1,7 +1,8 @@
-// recorder.js 的测试：node --test 环境，手动 mock 最小 DOM（document/Element），
-// 验证 buildTargetDescriptor 各字段提取、cssPath 构建（id 停止 / nth-child / 8 层上限）、
-// input 300ms debounce 合并、密码框脱敏、start/stop 生命周期与幂等守卫。
+// recorder.js 的测试：node --test 环境，手动 mock 最小 DOM（document/Element/Event），
+// 验证 buildTargetDescriptor 各字段提取、cssPath 构建（id 停止 / nth-of-type / 8 层上限）、
+// input 300ms debounce 合并、IME 组合期挂起、密码框脱敏、start/stop 生命周期与幂等守卫。
 // 注入方式与真实页面一致：受控求值 IIFE 后从 globalThis.__recorder 取实例。
+// MockEvent 用原型 getter 还原真实 Event 语义（见其注释），防「spread 事件丢字段」类回归。
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -90,9 +91,25 @@ function loadRecorder({ doc, frameId } = {}) {
   return { recorder, sandbox, doc };
 }
 
+// 真实 DOM Event 的 type/key/target/isComposing 都是**原型 getter**，不是自有可枚举
+// 属性——`{...e}` 只能复制自有属性，展开后这些字段全为 undefined。mock 必须还原这一
+// 语义，否则被测代码里"spread 事件对象"的写法在测试中看不出错（真实浏览器必然出错）。
+class MockEvent {
+  constructor(type, target, extra = {}) {
+    this._type = type;
+    this._target = target;
+    this._extra = extra;
+  }
+  get type() { return this._type; }
+  get target() { return this._target; }
+  get key() { return this._extra.key; }
+  get keyCode() { return this._extra.keyCode; }
+  get isComposing() { return !!this._extra.isComposing; }
+}
+
 // 直接派发一个事件给 document 捕获监听器（mock 不做冒泡，等价于捕获阶段收到）
 function dispatch(doc, type, target, extra = {}) {
-  const e = { type, target, ...extra };
+  const e = new MockEvent(type, target, extra);
   for (const fn of doc._listeners[type] || []) fn(e);
 }
 
@@ -173,7 +190,7 @@ test('buildTargetDescriptor：无显式 role 时从 tag 推断（button→button
   assert.equal(events[0].step.args.target.text, '提交订单');
 });
 
-test('buildTargetDescriptor：text 归一空白并截断到 120 字符', () => {
+test('buildTargetDescriptor：text 归一空白并截断到 100 字符（与回放搜索口径一致）', () => {
   const long = 'x'.repeat(200);
   const btn = new MockElement('button', { text: `  多个   空白\n换行\t制表 ${long}` });
   const doc = buildDocument({ bodyKids: [btn] });
@@ -184,7 +201,28 @@ test('buildTargetDescriptor：text 归一空白并截断到 120 字符', () => {
   dispatch(doc, 'click', btn);
   const t = events[0].step.args.target;
   assert.ok(t.text.startsWith('多个 空白 换行 制表'));
-  assert.equal(t.text.length, 120);
+  assert.equal(t.text.length, 100);
+});
+
+// 录制侧存进 flow 的文本上限，与回放侧 searchElements 返回的 text 上限必须一致：
+// background.js 的 findElementByTarget 对两者做全等比较，上限漂移会让超过较短上限的
+// 长 label（长链接、长 aria-label）第一级 text 定位必然失败，直接退化到 cssPath。
+// 两个文件是各自独立的 IIFE 内容脚本，无法共享模块，只能靠这个契约测试锁住。
+test('录制与回放两侧的文本截断上限一致（防口径漂移）', () => {
+  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'content-scripts');
+  const rec = readFileSync(path.join(dir, 'recorder.js'), 'utf8');
+  const bridge = readFileSync(path.join(dir, 'page-bridge.js'), 'utf8');
+
+  const recCap = Number(rec.match(/const TARGET_TEXT_CAP = (\d+);/)?.[1]);
+  const bridgeCap = Number(bridge.match(/const SEARCH_TEXT_CAP = (\d+);/)?.[1]);
+  assert.ok(Number.isInteger(recCap), 'recorder.js 应定义 TARGET_TEXT_CAP');
+  assert.ok(Number.isInteger(bridgeCap), 'page-bridge.js 应定义 SEARCH_TEXT_CAP');
+  assert.equal(recCap, bridgeCap, `录制截断 ${recCap} ≠ 回放截断 ${bridgeCap}，长文本定位会失效`);
+
+  const bg = readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'background.js'), 'utf8');
+  const bgCap = Number(bg.match(/const TARGET_TEXT_CAP = (\d+);/)?.[1]);
+  assert.equal(bgCap, recCap, `background.js 比较截断 ${bgCap} ≠ 录制截断 ${recCap}`);
 });
 
 test('buildTargetDescriptor：子 frame 场景挂上 __recorderFrameId', () => {
@@ -199,7 +237,7 @@ test('buildTargetDescriptor：子 frame 场景挂上 __recorderFrameId', () => {
 
 // ── cssPath 构建 ─────────────────────────────────────────────────────────────
 
-test('cssPath：同级多个相同 tag 时加 :nth-child(n)', () => {
+test('cssPath：同级多个相同 tag 时加 :nth-of-type(n)', () => {
   const link1 = new MockElement('a', { text: '第一页' });
   const link2 = new MockElement('a', { text: '第二页' });
   const nav = new MockElement('nav');
@@ -210,7 +248,29 @@ test('cssPath：同级多个相同 tag 时加 :nth-child(n)', () => {
   recorder.start((r) => events.push(r));
 
   dispatch(doc, 'click', link2);
-  assert.equal(events[0].step.args.target.cssPath, 'body > nav > a:nth-child(2)');
+  assert.equal(events[0].step.args.target.cssPath, 'body > nav > a:nth-of-type(2)');
+});
+
+test('cssPath：父元素子节点 tag 混合时序号按同 tag 计（nth-child 会错位）', () => {
+  // [div, a, a]：第二个 a 在同 tag 兄弟中是第 1 个。
+  // 用 :nth-child(1) 会匹配到 div（匹配失败），:nth-of-type(1) 才正确指向第一个 a；
+  // 这里断言第二个 a 得到 nth-of-type(2)，确保序号语义与选择器伪类一致。
+  const spacer = new MockElement('div', { text: 'x' });
+  const link1 = new MockElement('a', { text: '首页' });
+  const link2 = new MockElement('a', { text: '末页' });
+  const nav = new MockElement('nav');
+  nav.add(spacer, link1, link2);
+  const doc = buildDocument({ bodyKids: [nav] });
+  const { recorder } = loadRecorder({ doc });
+  const events = [];
+  recorder.start((r) => events.push(r));
+
+  dispatch(doc, 'click', link2);
+  assert.equal(events[0].step.args.target.cssPath, 'body > nav > a:nth-of-type(2)');
+
+  events.length = 0;
+  dispatch(doc, 'click', link1);
+  assert.equal(events[0].step.args.target.cssPath, 'body > nav > a:nth-of-type(1)');
 });
 
 test('cssPath：遇 id 用 #id 并停止向上', () => {
@@ -347,7 +407,7 @@ test('stop 时 pending input 补发，不丢最后一步', async () => {
 
 // ── 密码脱敏 ─────────────────────────────────────────────────────────────────
 
-test('密码框的 value 替换为 <REDACTED>', async () => {
+test('密码框的 value 替换为 {{password}} 占位符（S16）', async () => {
   const doc = buildDocument();
   const { recorder } = loadRecorder({ doc });
   const events = [];
@@ -360,8 +420,10 @@ test('密码框的 value 替换为 <REDACTED>', async () => {
   await new Promise(r => setTimeout(r, 360));
 
   assert.equal(events.length, 1);
-  assert.equal(events[0].step.args.value, '<REDACTED>');
-  assert.notEqual(events[0].step.args.value, 'p@ssw0rd!');
+  // 占位符而非 REDACATED：回放时由调用方注入实值，凭据因此不进 flows JSON / GIF / 上下文
+  assert.equal(events[0].step.args.value, '{{password}}');
+  assert.notEqual(events[0].step.args.value, 'p@ssw0rd!', '明文绝不能落入录制步骤');
+  assert.match(events[0].step.note, /密码，回放时注入/, 'note 应提示该步需要注入密码');
 });
 
 test('非密码 input 的 value 原样记录', async () => {
@@ -437,6 +499,78 @@ test('非交互元素与非 input 元素的事件被忽略', () => {
   dispatch(doc, 'click', new MockElement('div', { text: '纯文本' }));
   dispatch(doc, 'input', new MockElement('div'));
   assert.equal(events.length, 0);
+});
+
+// ── IME 组合输入（中文场景核心路径）─────────────────────────────────────────
+
+test('IME 组合期的 input 不录，compositionend 后只录最终中文值', async () => {
+  const doc = buildDocument();
+  const { recorder } = loadRecorder({ doc });
+  const events = [];
+  recorder.start((r) => events.push(r));
+
+  const input = new MockElement('input', { attrs: { placeholder: '搜索' } });
+  doc.body.add(input);
+
+  // 拼音逐键：每个 compositionupdate 都伴随一个 isComposing 的 input 事件
+  dispatch(doc, 'compositionstart', input);
+  input.value = 'ni';
+  dispatch(doc, 'input', input, { isComposing: true });
+  input.value = 'nihao';
+  dispatch(doc, 'input', input, { isComposing: true });
+  // 选词停顿超过 debounce 窗口也不该发出中间态
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(events.length, 0, '组合期间不应录到拼音中间态');
+
+  // 上屏：组合结束后值变为中文
+  input.value = '你好';
+  dispatch(doc, 'compositionend', input);
+  await new Promise((r) => setTimeout(r, 400));
+
+  assert.equal(events.length, 1, '应只录一笔最终值');
+  assert.equal(events[0].step.tool, 'form_input');
+  assert.equal(events[0].step.args.value, '你好');
+});
+
+test('isComposing 的 keydown（选词 Enter / 取消 Escape）不录成按键步骤', () => {
+  const doc = buildDocument();
+  const { recorder } = loadRecorder({ doc });
+  const events = [];
+  recorder.start((r) => events.push(r));
+
+  // contenteditable 富文本：IME 确认 Enter 的 target 不是 input/textarea，
+  // 单靠"输入框内 Enter 不录"的规则挡不住，必须查 isComposing/keyCode 229
+  const editor = new MockElement('div', { attrs: { role: 'textbox' } });
+  editor.isContentEditable = true;
+  doc.body.add(editor);
+
+  dispatch(doc, 'keydown', editor, { key: 'Enter', isComposing: true });
+  dispatch(doc, 'keydown', editor, { key: 'Escape', keyCode: 229 });
+  assert.equal(events.length, 0, '组合期按键不应成步');
+
+  // 组合结束后的真实按键照常录制
+  dispatch(doc, 'keydown', editor, { key: 'Escape' });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].step.args.key, 'Escape');
+});
+
+test('组合期标志随 stop 复位，下次录制不受残留状态影响', async () => {
+  const doc = buildDocument();
+  const { recorder } = loadRecorder({ doc });
+  const events = [];
+  const input = new MockElement('input', { attrs: { placeholder: '备注' } });
+  doc.body.add(input);
+
+  recorder.start((r) => events.push(r));
+  dispatch(doc, 'compositionstart', input); // 未收到 compositionend 就停止
+  recorder.stop();
+
+  recorder.start((r) => events.push(r));
+  input.value = '中文';
+  dispatch(doc, 'input', input); // 若 composing 残留为 true，这里会被吞掉
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(events.length, 1);
+  assert.equal(events[0].step.args.value, '中文');
 });
 
 test('change 只兜底 select，input 上的 change 不重复记录', async () => {

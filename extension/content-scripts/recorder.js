@@ -13,12 +13,19 @@
     'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
   const INPUT_DEBOUNCE_MS = 300;
   const HIGHLIGHT_MS = 2000;
+  // target 文本字段的截断上限。必须与回放侧的搜索/比较口径一致：
+  // page-bridge.js 的 searchElements 返回的 text 截到同样长度，background.js 的
+  // findElementByTarget 做全等比较——两侧不一致时，超过较短上限的长 label
+  // （长链接、长 aria-label）第一级 text 定位必然失败。改这里要同步改那两处。
+  const TARGET_TEXT_CAP = 100;
 
   let isRecording = false;
   let onEvent = null;
   // pendingInput:{ step, timer } | null —— 同一元素的连续 input 300ms 静默后只发一次
   let pendingInput = null;
   let lastInputEl = null;
+  // IME 组合进行中（compositionstart..end）：期间不录 input/keydown，避免拼音中间态成步
+  let composing = false;
 
   // ── 元素识别 ────────────────────────────────────────────────────────────────
 
@@ -32,7 +39,19 @@
   }
 
   function normText(s) {
-    return (s || '').replace(/\s+/g, ' ').trim();
+    // 用页面侧共享的归一（剔零宽字符/PUA + 折叠空白 + well-formed），口径必须与
+    // page-bridge.js 的 searchElements 完全一致：回放时 background.js 拿录制存的
+    // target.text 与搜索结果 it.text 做全等比较，归一规则不同则长文本永远比不上。
+    return globalThis.__textUtils
+      ? globalThis.__textUtils.normText(s)
+      : (s || '').replace(/\s+/g, ' ').trim();
+  }
+
+  // 码点安全截断，与 lib/text.js 的 safeSlice 等价
+  function clip(s, max) {
+    return globalThis.__textUtils
+      ? globalThis.__textUtils.safeSlice(normText(s), max)
+      : normText(s).slice(0, max);
   }
 
   // 从 tag 推断语义 role，与 accessibility-tree 的映射保持一致方向
@@ -55,8 +74,10 @@
   }
 
   // ── cssPath 构建 ────────────────────────────────────────────────────────────
-  // 从元素向上逐层取 tag，同级存在多个相同 tag 时加 :nth-child(n)（按自己在
-  // 父元素中的实际位置），遇 id 用 #id 并停止，最多 8 层。
+  // 从元素向上逐层取 tag，同级存在多个相同 tag 时加 :nth-of-type(n)（按自己在
+  // 同 tag 兄弟中的序号），遇 id 用 #id 并停止，最多 8 层。
+  // 必须用 nth-of-type 而非 nth-child：sameIndex 数的是同 tag 兄弟，nth-child 数的
+  // 是全部兄弟，父元素子节点 tag 混合时后者会匹配到错误元素（甚至匹配不到）。
   function buildCssPath(el) {
     const parts = [];
     let cur = el;
@@ -80,7 +101,7 @@
             if (child === cur) sameIndex = sameCount;
           }
         }
-        if (sameCount > 1) part += `:nth-child(${sameIndex})`;
+        if (sameCount > 1) part += `:nth-of-type(${sameIndex})`;
       }
       parts.unshift(part);
       cur = parent;
@@ -94,14 +115,16 @@
     const tag = el.tagName.toLowerCase();
     const desc = { tag };
 
-    const text = normText(el.innerText || el.textContent);
-    if (text) desc.text = text.slice(0, 120);
+    // clip = normText（与 page-bridge 同口径归一）+ 码点安全截断。emoji/CJK 扩展 B
+    // 字符落在截断点时不留半个代理对，否则序列化进 flows JSON 会变 U+FFFD。
+    const text = clip(el.innerText || el.textContent, TARGET_TEXT_CAP);
+    if (text) desc.text = text;
 
-    const aria = normText(el.getAttribute('aria-label') || el.getAttribute('title'));
-    if (aria) desc.ariaLabel = aria.slice(0, 120);
+    const aria = clip(el.getAttribute('aria-label') || el.getAttribute('title'), TARGET_TEXT_CAP);
+    if (aria) desc.ariaLabel = aria;
 
-    const ph = normText(el.getAttribute('placeholder'));
-    if (ph) desc.placeholder = ph.slice(0, 120);
+    const ph = clip(el.getAttribute('placeholder'), TARGET_TEXT_CAP);
+    if (ph) desc.placeholder = ph;
 
     const explicitRole = el.getAttribute('role');
     if (explicitRole) desc.role = normText(explicitRole);
@@ -123,12 +146,22 @@
     const tag = el.tagName.toLowerCase();
 
     if (e.type === 'input' || e.type === 'change') {
-      const value = el.type === 'password' ? '<REDACTED>'
+      // 密码字段记占位符而非明文：值不进 flows JSON、不进 GIF、不进模型上下文。
+      // 回放时由调用方通过 record_run 的 variables 注入实值（S16，参考 Stagehand 的
+      // %variableName% 机制）。旧流程里的 '<REDACTED>' 仍被 record_run 识别为同一语义，
+      // 保持向后兼容。
+      const isPassword = el.type === 'password';
+      const value = isPassword ? '{{password}}'
         : String(el.value != null ? el.value : '');
       const label = target.placeholder || target.ariaLabel || target.text || tag;
       return {
         type: 'input',
-        step: { tool: 'form_input', args: { target, value }, note: `填写「${label}」`, ts },
+        step: {
+          tool: 'form_input',
+          args: { target, value },
+          note: `填写「${label}」${isPassword ? '（密码，回放时注入）' : ''}`,
+          ts,
+        },
       };
     }
 
@@ -191,6 +224,9 @@
 
     if (e.type === 'keydown') {
       if (!NAV_KEYS.has(e.key)) return;
+      // IME 组合中的按键不是用户意图：选词 Enter（确认候选）、取消 Escape 都会到这里。
+      // keyCode 229 是组合期间的固定哨兵值，isComposing 在部分浏览器滞后，两者都查。
+      if (e.isComposing || e.keyCode === 229 || composing) return;
       const el = e.target;
       const tag = el.tagName.toLowerCase();
       if (!isInteractive(el)) return;
@@ -216,27 +252,55 @@
       const tag = el.tagName.toLowerCase();
       if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
       if (e.type === 'change' && tag !== 'select') return; // input 事件已覆盖，change 只兜底 select
-      // 换了输入框：上一笔立即发出，避免 debounce 吞掉非连续输入
-      if (pendingInput && lastInputEl && lastInputEl !== el) flushPendingInput();
-      lastInputEl = el;
-      const target = buildTargetDescriptor(el);
-      debounceInput(buildStep(e, el, target));
+      // IME 组合中（拼音选词）不录，由 compositionend 统一录最终值
+      if (e.isComposing || composing) return;
+      queueInputStep(el, e.type);
       return;
     }
 
     if (e.type === 'click') {
-      const el = e.target;
-      if (!isInteractive(el)) {
-        // 点击落在纯文本上时找最近的可交互祖先（label 包 input、span 套 button 的常见结构）
-        let anc = el.parentElement;
-        for (let i = 0; anc && i < 5 && !isInteractive(anc); i++) anc = anc.parentElement;
-        if (!anc || !isInteractive(anc)) return;
-        return handleEvent({ ...e, target: anc });
-      }
-      flushPendingInput();
-      const target = buildTargetDescriptor(el);
-      emit(buildStep(e, el, target));
+      handleClick(e.target);
     }
+  }
+
+  // input/change 的录制入口，compositionend 也复用（部分浏览器组合结束后不再补发 input）
+  function queueInputStep(el, eventType) {
+    // 换了输入框：上一笔立即发出，避免 debounce 吞掉非连续输入
+    if (pendingInput && lastInputEl && lastInputEl !== el) flushPendingInput();
+    lastInputEl = el;
+    const target = buildTargetDescriptor(el);
+    debounceInput(buildStep({ type: eventType || 'input' }, el, target));
+  }
+
+  // 点击录制：目标非交互时上溯最近的可交互祖先（label 包 input、span 套 button）。
+  // 不能用 spread 事件对象重入 handleEvent——真实 DOM Event 的 type/key 都是原型
+  // getter，{...e} 只复制自有属性，重入后 e.type 为 undefined、所有分支落空，
+  // 「文本包在子元素里」这类最常见结构的点击会被整类静默丢弃。
+  function handleClick(el) {
+    if (!el || el.nodeType !== 1) return;
+    if (!isInteractive(el)) {
+      let anc = el.parentElement;
+      for (let i = 0; anc && i < 5 && !isInteractive(anc); i++) anc = anc.parentElement;
+      if (!anc || !isInteractive(anc)) return;
+      el = anc;
+    }
+    flushPendingInput();
+    const target = buildTargetDescriptor(el);
+    emit(buildStep({ type: 'click' }, el, target));
+  }
+
+  // IME 组合状态：compositionstart 到 compositionend 之间挂起 input 录制，
+  // 否则选词停顿超过 debounce 窗口会把拼音中间态录成独立步骤。
+  function handleComposition(e) {
+    if (e.type === 'compositionstart') { composing = true; return; }
+    if (e.type !== 'compositionend') return;
+    composing = false;
+    if (!isRecording || !onEvent) return;
+    const el = e.target;
+    if (!el || el.nodeType !== 1) return;
+    const tag = el.tagName.toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea') return;
+    queueInputStep(el, 'input');
   }
 
   // ── 高亮注入 ────────────────────────────────────────────────────────────────
@@ -294,12 +358,14 @@
     // 停止前把 debounce 中的最后一笔输入发出，避免丢步骤
     flushPendingInput();
     isRecording = false;
+    composing = false;
     onEvent = null;
     return true;
   }
 
   const listeners = [['click', handleEvent], ['input', handleEvent],
-    ['keydown', handleEvent], ['change', handleEvent], ['submit', handleEvent]];
+    ['keydown', handleEvent], ['change', handleEvent], ['submit', handleEvent],
+    ['compositionstart', handleComposition], ['compositionend', handleComposition]];
   for (const [type, fn] of listeners) {
     document.addEventListener(type, fn, true);
   }

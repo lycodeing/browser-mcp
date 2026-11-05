@@ -1,6 +1,8 @@
 // 标签页与标签组的纯逻辑：颜色分配、按名字精确匹配组、名字规范化、列表格式化。
 // 不依赖 chrome.*，方便用 node:test 覆盖。
 
+import { safeSlice } from './text.js';
+
 // 可分配的组颜色，不含 grey（grey 用于 Chrome 默认样式，无辨识度）
 export const TAB_GROUP_COLORS = ['blue', 'cyan', 'green', 'orange', 'pink', 'purple', 'red', 'yellow'];
 
@@ -55,8 +57,10 @@ export function formatTabList(tabs, groups, { group } = {}) {
 // tabId 不存在时的错误文案：附上真实存在的标签页（最多 max 行），让调用方可自纠，
 // 而不是只有 chrome 原生的 "No tab with id: N"。
 export function tabNotFoundMessage(tabId, tabs, { max = 10 } = {}) {
+  // 标题截断必须码点安全：页面标题里的 emoji 落在第 60 个 code unit 上时，
+  // 普通 slice 会留下半个代理对，JSON 序列化后客户端解析失败（chrome-devtools-mcp #3215 同类）
   const lines = (tabs || []).slice(0, max).map(t =>
-    `[${t.id}] "${String(t.title || 'Untitled').slice(0, 60)}" ${t.url}`);
+    `[${t.id}] "${safeSlice(String(t.title || 'Untitled'), 60)}" ${t.url}`);
   return `Tab ${tabId} not found. tabId is the numeric Chrome tab id; list real ones with the tabs tool (action: "list"). `
     + `Open tabs:\n${lines.join('\n') || '(none)'}`;
 }

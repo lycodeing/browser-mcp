@@ -3,20 +3,12 @@
 // 响应体不缓存，detail 时才向浏览器取；超长文本截断，二进制不回传，saveTo 时经 x-file 内容项交给 relay 落盘。
 
 import { formatList, formatDetail, formatSize, truncateText, failureReason } from '../lib/network.js';
+import { utf8ToBase64 } from '../lib/text.js';
 
 // base64 后需低于 ws 单条 100 MB 上限，取 32 MB 原始字节
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const BODY_GONE = /No data found|evicted from inspector cache/i;
 const POST_DATA_KEPT = 8 * 1024;
-
-function utf8ToBase64(text) {
-  const bytes = new TextEncoder().encode(text);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(bin);
-}
 
 const base64Bytes = (b64) => Math.floor((b64.length * 3) / 4) - (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0);
 
