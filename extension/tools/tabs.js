@@ -11,7 +11,7 @@ import {
 // create / duplicate 的加载等待上限（毫秒）
 const LOAD_TIMEOUT_MS = 15000;
 
-export function createTabsTool({ chrome, ok, err, waitForLoad, sleep }) {
+export function createTabsTool({ chrome, ok, err, waitForLoad, sleep, probeTab = async () => ({ contentScriptReady: null, cdpAttached: null }) }) {
 
   async function actionList(args) {
     const tabs = await chrome.tabs.query({});
@@ -77,6 +77,28 @@ export function createTabsTool({ chrome, ok, err, waitForLoad, sleep }) {
       return ok([{ type: 'text', text: `Created tab [${tab.id}]${groupNote}, still loading\nURL: ${finalTab.url}` }]);
     }
     return ok([{ type: 'text', text: `Created tab [${tab.id}]${groupNote}, loaded (${ms}s)\nURL: ${finalTab.url}\nTitle: ${finalTab.title}` }]);
+  }
+
+  async function actionWorkspace(args) {
+    const source = await chrome.tabs.get(args.sourceTabId);
+    if (!source?.url || isSystemUrl(source.url)) return err('sourceTabId must reference a normal http(s) tab');
+    const groupName = args.group === undefined ? null : normalizeGroupName(args.group);
+    if (args.group !== undefined && !groupName) return err(`Invalid group name: "${args.group}"`);
+    const tab = await chrome.tabs.create({ url: source.url, active: args.active !== false });
+    if (groupName) await addToGroup([tab.id], tab.windowId, groupName);
+    await waitForLoad(tab.id, LOAD_TIMEOUT_MS);
+    let status = { contentScriptReady: false, cdpAttached: false, lastAttachError: null };
+    try {
+      Object.assign(status, await probeTab(tab.id));
+    } catch (e) {
+      status.lastAttachError = e.message;
+    }
+    const finalTab = await chrome.tabs.get(tab.id);
+    return ok([{ type: 'text', text: JSON.stringify({
+      sourceTabId: args.sourceTabId, tabId: tab.id, url: finalTab.url,
+      title: finalTab.title || '', group: groupName, ...status,
+      recovery: status.cdpAttached ? null : 'read_page/find/form_input may still work; wait a few seconds or create another workspace if CDP remains unavailable',
+    }, null, 2) }]);
   }
 
   async function actionClose(args) {
@@ -174,6 +196,7 @@ export function createTabsTool({ chrome, ok, err, waitForLoad, sleep }) {
     activate: [actionActivate, args => Number.isInteger(args.tabId), 'activate requires tabId'],
     reload: [actionReload, args => Number.isInteger(args.tabId), 'reload requires tabId'],
     duplicate: [actionDuplicate, args => Number.isInteger(args.tabId), 'duplicate requires tabId'],
+    workspace: [actionWorkspace, args => Number.isInteger(args.sourceTabId), 'workspace requires sourceTabId'],
     group: [actionGroup, args => Array.isArray(args.tabIds) && args.tabIds.length > 0, 'group requires tabIds'],
   };
 
@@ -196,6 +219,7 @@ export function createTabsTool({ chrome, ok, err, waitForLoad, sleep }) {
     toolTabActivate: makeTool('activate'),
     toolTabReload: makeTool('reload'),
     toolTabDuplicate: makeTool('duplicate'),
+    toolTabWorkspace: makeTool('workspace'),
     toolTabGroup: makeTool('group'),
   };
 }

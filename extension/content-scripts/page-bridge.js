@@ -102,8 +102,9 @@
     }
 
     const results = [];
-    // 精准选择器直接命中可交互元素，避免全量 DOM 扫描；递归进入 open shadow root
-    const SELECTOR = 'a, button, input, select, textarea, label, [role], [tabindex]';
+    // 交互控件优先，普通可见文本也纳入：span.link-text、pre 结果区常用于
+    // 自定义按钮和 waitText，不能只扫描 button/input 导致结果存在却等不到。
+    const SELECTOR = 'a, button, input, select, textarea, label, [role], [tabindex], span, pre, p, td, th, li';
     const MAX_SHADOW_DEPTH = 20;
     const allEls = [];
     (function collect(root, depth) {

@@ -41,11 +41,11 @@ test('公布的 schema 对数字/布尔/数组同时放行字符串形式', asyn
   }
 });
 
-test('工具清单恰好 44 个，旧工具已删除，新工具已就位', async () => {
+test('工具清单恰好 49 个，旧工具已删除，新工具已就位', async () => {
   const client = await connectClient();
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  assert.equal(names.length, 44);
+  assert.equal(names.length, 49);
   for (const old of ['tabs_context', 'tabs_create', 'tabs_close', 'read_network_requests', 'tabs', 'network', 'emulate']) {
     assert.ok(!names.includes(old), `${old} 应被删除`);
   }
@@ -489,7 +489,7 @@ test('click 的 ref 优先路径与默认值下发', async () => {
   assert.notEqual(res.isError, true, JSON.stringify(res));
   assert.equal(received[0].tool, 'click');
   // 未传的 button/double/triple 由 schema default 填充
-  assert.deepEqual(received[0].arguments, { tabId: 7, ref: 'ref_12', button: 'left', double: false, triple: false });
+  assert.deepEqual(received[0].arguments, { tabId: 7, ref: 'ref_12', button: 'left', double: false, triple: false, exact: true, scope: 'page' });
 });
 
 test('click 的字符串 coordinate 与 double=true 还原为原生类型', async () => {
@@ -501,7 +501,7 @@ test('click 的字符串 coordinate 与 double=true 还原为原生类型', asyn
     arguments: { tabId: 7, coordinate: '[601, 385]', double: 'true', button: 'right' },
   });
   assert.notEqual(res.isError, true, JSON.stringify(res));
-  assert.deepEqual(received[0].arguments, { tabId: 7, coordinate: [601, 385], double: true, triple: false, button: 'right' });
+  assert.deepEqual(received[0].arguments, { tabId: 7, coordinate: [601, 385], double: true, triple: false, button: 'right', exact: true, scope: 'page' });
 });
 
 test('click 缺 ref 与 coordinate 时被拒绝', async () => {

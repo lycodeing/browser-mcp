@@ -7,6 +7,8 @@
 export function createComputerTools({
   chrome, ok, err, ensureCdp, ensureCs, getElemCoords, refNotFound, toCss,
   captureScreenshot, shotScale, setDialogMode, clearDialogMode, appendDialogNotes, sleep,
+  findTextTarget = async () => err('Text click is unavailable'),
+  waitForText = async () => ok([{ type: 'text', text: 'waited' }]),
 }) {
   const send = (tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, params);
 
@@ -73,17 +75,32 @@ export function createComputerTools({
   async function toolClick(args) {
     const { tabId, ref, coordinate, button = 'left', double = false, triple = false } = args;
     if (!tabId) return err('tabId is required');
-    if (!ref && !coordinate) return err('coordinate or ref required');
+    if (!ref && !coordinate && !args.text) return err('coordinate, ref or text required');
     await ensureCdp(tabId);
     const t0 = setDialogMode(tabId, args);
     try {
-      const pt = await resolveClickPoint(args, tabId);
+      let clickArgs = args;
+      if (args.text) {
+        const found = await findTextTarget(args);
+        if (found.isError) return appendDialogNotes(tabId, t0, found);
+        clickArgs = { ...args, ref: JSON.parse(found.content[0].text).ref };
+      }
+      const pt = await resolveClickPoint(clickArgs, tabId);
       if (pt.error) return appendDialogNotes(tabId, t0, pt.error);
       const clickCount = triple ? 3 : double ? 2 : 1;
       await dispatchClick(tabId, { x: pt.x, y: pt.y, button, clickCount });
       const [lx, ly] = coordinate || [pt.x, pt.y];
       const kind = clickCount === 3 ? 'Triple-click' : clickCount === 2 ? 'Double-click' : 'Click';
-      return appendDialogNotes(tabId, t0, ok([{ type: 'text', text: `${kind} (${button}) at (${Math.round(lx)},${Math.round(ly)})` }]));
+      const where = args.text ? ` text "${args.text}" (${clickArgs.ref})` : ` at (${Math.round(lx)},${Math.round(ly)})`;
+      if (args.waitText) {
+        const waited = await waitForText(tabId, args.waitText);
+        if (waited.isError) {
+          // 点击已发生：必须与"点击前失败"区分，避免模型重复点击造成重复提交。
+          const context = { type: 'text', text: `Already clicked${where}; waitText "${args.waitText}" did not appear. Do not click again; verify page state first.` };
+          return appendDialogNotes(tabId, t0, { ...waited, content: [context, ...waited.content] });
+        }
+      }
+      return appendDialogNotes(tabId, t0, ok([{ type: 'text', text: `${kind} (${button})${where}` }]));
     } finally {
       clearDialogMode(tabId);
     }

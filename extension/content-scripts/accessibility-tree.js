@@ -184,12 +184,13 @@
           // 子孙不再重复），不能换成 textContent 全子树文本。三者都已 clip（归一+码点截断）。
           rawText = label || (ABSORB_TAGS.has(tag) ? clip(el.innerText, 120) : own);
           const checked = (el.type === 'checkbox' || el.type === 'radio') ? ` checked=${el.checked}` : '';
-          // 密码框只报告"有值"，绝不输出明文：用户在页面手输密码后调 read_page，
-          // 旧实现会把密码原文进模型上下文与会话日志（recorder 侧早已 REDACTED，
-          // 同一产品内隐私口径必须一致）。
+          // 密码与秘密字段（type=text 的验证码/票据/PIN 等）只报告"有值"，绝不输出
+          // 明文：用户在页面手输密码后调 read_page，旧实现会把密码原文进模型上下文与
+          // 会话日志（recorder 侧早已 REDACTED，同一产品内隐私口径必须一致）。
           let value = '';
           if ((tag === 'input' || tag === 'textarea') && el.value) {
-            value = el.type === 'password' ? ' value="••••"' : ` value="${esc(clip(el.value, 60))}"`;
+            const secret = T.isSecretField ? T.isSecretField(el) : el.type === 'password';
+            value = secret ? ' value="••••"' : ` value="${esc(clip(el.value, 60))}"`;
           }
           const disabled = el.disabled ? ' disabled' : '';
           // 值域内联（S17）：select 的选项数/前几项、range/number 的 min/max/step

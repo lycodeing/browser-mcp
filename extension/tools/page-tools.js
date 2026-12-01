@@ -5,7 +5,7 @@
 
 import { formatJsResult, truncateResult, MAX_CODE_CHARS, wrapExpression, pickContextId } from '../lib/js-tool.js';
 import { mergeFrameTexts, formatSingleFrameText } from '../lib/page-text.js';
-import { parseRef, flattenFrameTree, buildFrameIdMap } from '../lib/frames.js';
+import { parseRef, flattenFrameTree, buildFrameIdMap, formatRef } from '../lib/frames.js';
 
 export function createPageTools({ chrome, ok, err, ensureCdp, ensureCs, runInRefFrame, getElemCoords, sleep, frameContexts }) {
   const send = (tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, params);
@@ -236,5 +236,43 @@ export function createPageTools({ chrome, ok, err, ensureCdp, ensureCs, runInRef
     return err('Provide ref (input[type=file]) or triggerRef (upload button)');
   }
 
-  return { toolJavascript, toolGetPageText, toolFileUpload };
+  async function researchFrames(tabId, func, args) {
+    await ensureCs(tabId);
+    let injected;
+    try {
+      injected = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func, args });
+    } catch (e) {
+      throw new Error(`Research page tools failed: ${e.message}`);
+    }
+    return injected.filter(item => item.result && !item.result.error);
+  }
+
+  async function toolFindTextTarget(args) {
+    if (!Number.isInteger(args.tabId) || !args.text) return err('tabId and text required');
+    const frames = await researchFrames(args.tabId,
+      (options) => globalThis.__researchTools?.findTextTarget(options) ?? { error: 'research-tools not injected' },
+      [{ text: args.text, withinText: args.withinText || '', exact: args.exact !== false, scope: args.scope || 'page' }]);
+    const matches = frames.flatMap(item => (item.result.matches || []).map(match => ({
+      ...match, ref: formatRef(item.frameId, match.ref),
+    })));
+    if (!matches.length) return err(`No visible elements found matching "${args.text}"${args.withinText ? ` within "${args.withinText}"` : ''}`);
+    if (matches.length > 1) return err(`Multiple visible elements match "${args.text}"; add withinText or exact:true:\n${JSON.stringify(matches, null, 2)}`);
+    return ok([{ type: 'text', text: JSON.stringify(matches[0]) }]);
+  }
+
+  async function toolInspectForm(args) {
+    if (!Number.isInteger(args.tabId)) return err('tabId required');
+    const frames = await researchFrames(args.tabId,
+      (options) => globalThis.__researchTools?.inspectForm(options) ?? { error: 'research-tools not injected' },
+      [{ scope: args.scope || 'visible-dialog', includeValues: args.includeValues === true, maxFields: args.maxFields || 50 }]);
+    const output = frames.map(item => ({
+      frameId: item.frameId,
+      ...item.result,
+      fields: (item.result.fields || []).map(field => ({ ...field, ref: formatRef(item.frameId, field.ref) })),
+    }));
+    if (!output.length) return err('No accessible frames with form information');
+    return ok([{ type: 'text', text: JSON.stringify({ frames: output }, null, 2) }]);
+  }
+
+  return { toolJavascript, toolGetPageText, toolFileUpload, toolFindTextTarget, toolInspectForm };
 }

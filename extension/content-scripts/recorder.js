@@ -168,20 +168,25 @@
     const tag = el.tagName.toLowerCase();
 
     if (e.type === 'input' || e.type === 'change') {
-      // 密码字段记占位符而非明文：值不进 flows JSON、不进 GIF、不进模型上下文。
-      // 回放时由调用方通过 record_run 的 variables 注入实值（S16，参考 Stagehand 的
-      // %variableName% 机制）。旧流程里的 '<REDACTED>' 仍被 record_run 识别为同一语义，
-      // 保持向后兼容。
+      // 密码与秘密字段（type=text 的验证码/票据/PIN 等）记占位符而非明文：值不进
+      // flows JSON、不进 GIF、不进模型上下文。回放时由调用方通过 record_run 的
+      // variables 注入实值（S16，参考 Stagehand 的 %variableName% 机制）。旧流程里的
+      // '<REDACTED>' 仍被 record_run 识别为同一语义，保持向后兼容。
       const isPassword = el.type === 'password';
+      const isSecret = !isPassword && globalThis.__textUtils?.isSecretField?.(el);
+      const fieldName = el.name || (el.getAttribute && el.getAttribute('name')) || el.id || '';
+      const secretName = String(fieldName).replace(/\W+/g, '_').replace(/^_+|_+$/g, '');
       const value = isPassword ? '{{password}}'
+        : isSecret ? `{{${secretName || 'secret'}}}`
         : String(el.value != null ? el.value : '');
       const label = target.placeholder || target.ariaLabel || target.text || tag;
+      const secretNote = isPassword ? '（密码，回放时注入）' : isSecret ? '（秘密字段，回放时注入）' : '';
       return {
         type: 'input',
         step: {
           tool: 'form_input',
           args: { target, value },
-          note: `填写「${label}」${isPassword ? '（密码，回放时注入）' : ''}`,
+          note: `填写「${label}」${secretNote}`,
           ts,
         },
       };

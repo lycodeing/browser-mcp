@@ -105,7 +105,7 @@ test('record_run 的默认参数 strict:true / stepDelayMs:300 到达扩展', as
 
 test('BASE_TIMEOUTS 覆盖全部 record_* 工具且数值正确', () => {
   const expected = {
-    record_start: 10000, record_stop: 30000, record_list: 5000,
+    record_start: 10000, record_stop: 125000, record_list: 5000,
     record_run: 300000, record_delete: 5000,
     record_export_gif: 10000, record_export_json: 5000,
   };
@@ -114,7 +114,8 @@ test('BASE_TIMEOUTS 覆盖全部 record_* 工具且数值正确', () => {
   }
   // 最终生效超时 = 基础值（非排队）或 基础值 + 30000（排队）
   assert.equal(TOOL_TIMEOUTS.record_start, 40000);
-  assert.equal(TOOL_TIMEOUTS.record_stop, 60000);
+  // record_stop 含网络报告生成（慢 CDP 下 100 条正文回收），预算与扩展侧 120s 对齐
+  assert.equal(TOOL_TIMEOUTS.record_stop, 155000);
   assert.equal(TOOL_TIMEOUTS.record_run, 330000);
   assert.equal(TOOL_TIMEOUTS.record_list, 5000);
   assert.equal(TOOL_TIMEOUTS.record_delete, 5000);

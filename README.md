@@ -6,13 +6,13 @@
 
 **让 AI 助手直接操控你正在用的 Chrome。**
 
-一个 Chrome 扩展 + 本地 MCP Relay，把浏览器能力以 44 个工具的形式提供给 ZCode、Claude Code、pi 等任何支持 MCP 的客户端。
+一个 Chrome 扩展 + 本地 MCP Relay，把浏览器能力以 49 个工具的形式提供给 ZCode、Claude Code、pi 等任何支持 MCP 的客户端。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?logo=node.js&logoColor=white)
 ![Chrome MV3](https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-8A2BE2)
-![Tools](https://img.shields.io/badge/tools-44-orange)
+![Tools](https://img.shields.io/badge/tools-49-orange)
 
 [GitHub](https://github.com/lycodeing/browser-mcp) · [Gitee 镜像](https://gitee.com/lycodeing/browser-mcp)
 
@@ -46,7 +46,23 @@ Relay 对 AI 一侧暴露 MCP 端点，对浏览器一侧运行 WebSocket 服务
 
 ## 功能一览
 
-44 个工具，按用途分五组。
+49 个工具，按用途分五组。
+
+### 调研与接口验证（V2.6 新增）
+
+| 工具 | 功能 |
+|------|------|
+| `network_wait` | 等待 URL/方法匹配的请求完成，直接返回脱敏接口契约；`sinceSeq` 排除上一次操作的旧请求，多个匹配时列出候选 |
+| `network_contract` | 按请求序号返回结构化请求/响应，保留真实字段名与参数形态，默认遮蔽令牌、密码、MFA 种子和验证码 |
+| `request_replay` | 在当前页面同源上下文重放已捕获请求；默认 `dryRun:true`，发送非 GET/HEAD 必须 `allowWrite:true`，只能覆盖已有正文参数，不能改 URL、Cookie、Authorization；认证类头不随重放发送，dry-run 以 `maskedHeadersSent` 明示 |
+| `inspect_form` | 摘要可见弹窗/抽屉或整页的输入框、开关、下拉选项和按钮，跨 iframe 返回可直接操作的 ref；密码与秘密/验证码字段（含 type=text）的值永不返回 |
+| `tab_workspace` | 复制源标签页 URL 到新标签页，保留登录态并预检内容脚本/CDP，返回能力状态和恢复建议；不关闭源标签页。只复制 URL：POST 渲染页与一次性 token 链接可能无法在新标签复现 |
+| `click` 文本定位 | `text` + `withinText` + `exact` 支持普通 `span.link-text` 等非标准控件，`scope:"visible-dialog"` 限定弹窗，`waitText` 合并结果等待；歧义时返回候选不盲点；`waitText` 超时错误注明已点击，避免重复提交 |
+| 录制网络报告 | `record_start(captureNetwork:true)` 关联操作与接口，`record_stop` 在流程旁保存 `<name>.report.md`；无 `name` 时可用 `saveTo` 导出报告，两者都缺省时报告直接随结果返回 |
+
+典型调研路径：`tab_workspace` → `click(text, withinText)` / `inspect_form` → `network_list` 取序号 → `network_wait(sinceSeq)` → `network_contract` → `request_replay` 先 dry-run。报告与契约只保留字段结构，不替代业务端对敏感操作的授权和状态机。
+
+**脱敏规则**：`network_detail` 的请求/响应正文现在默认脱敏，`rawBody:true` 才读取原文或用 `saveTo` 落盘原文；`rawHeaders:true` 只控制请求/响应头，不再控制正文。`network_wait`、`network_contract`、`request_replay` 和调研报告不提供原文输出，秘密字段统一替换为 `<redacted>`。覆盖面包括 URL query/hash 中的票据、会话、验证码与 OAuth code，表单值内嵌的编码 JSON，multipart 敏感字段，裸 JWT/Bearer 值，以及录制 note 和错误消息。正文脱敏先截断后处理并设 256 KB 硬上限，超长正文不会卡死扩展。
 
 ### 操作录制（V2.4 新增）
 

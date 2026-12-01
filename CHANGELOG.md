@@ -2,6 +2,49 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。工具数量与接口以 README 为准。
 
+## [2.6.0] — 2026-11-30
+
+面向真实网站接口调研的快捷操作，工具数由 44 增至 49。
+
+### 新增
+
+- `network_wait`：按 URL、方法、`sinceSeq` 等待完成的请求并直接返回脱敏契约，不再反复 list/detail。
+- `network_contract`：保留真实字段名与参数结构，递归遮蔽认证头、密码、MFA 种子和验证码。
+- `request_replay`：当前页面同源重放，默认 dry-run；写请求显式授权，禁止修改 URL、Cookie 和 Authorization。
+- `click` 文本定位：`text` / `withinText` / `exact` / `scope` / `waitText`，普通 span 和自定义开关也可操作，歧义不盲点。
+- `inspect_form`：可见弹窗/抽屉的紧凑控件摘要，支持 iframe，密码值始终不返回。
+- `tab_workspace`：从现有页面创建并诊断自动化标签页，保留源页面和登录态。
+- `record_start(captureNetwork:true)`：生成步骤—接口关联报告，保存结构化数据与 `<name>.report.md`。
+- `network_list(sinceSeq)` 与 `state.cdpAttached`：支持增量观察与调试器状态判断。
+
+### 安全行为变更
+
+- `network_detail` 请求/响应正文默认脱敏；`rawBody:true` 才返回或落盘原文，`rawHeaders:true` 不再同时暴露正文秘密。
+- 契约、重放结果与调研报告统一脱敏；二进制正文不进入契约和报告。
+- 脱敏覆盖面扩大：URL query 与 hash 中的票据/会话/验证码/OAuth code（含百分号编码键）、表单值内嵌的编码 JSON、multipart 敏感字段（含单引号 name 与截断末段）、裸 JWT 与 Bearer 值（含普通头值）、无引号键 JSON 均被遮蔽；录制 note 与错误消息输出前同样脱敏。`auth/pin/code` 按词边界判定，不误杀 author/shipping/spinner 等业务参数。
+- `request_replay` 不再随重放发送认证类请求头（x-api-key、cftk、CSRF 等），Cookie 仍由浏览器携带；dry-run 以 `maskedHeadersSent` 明示被剔除的头，审查与实际发送一致。
+- 正文脱敏先截断后处理并设 256 KB 硬上限，正则改为锚定写法，超长 minified JS/base64 响应不再卡死 service worker；multipart 改为按 boundary 逐段线性扫描（无嵌套量词），敏感段无论头行多少、name 后是否带 filename 尾参一律遮蔽值，恶意头堆叠正文毫秒级完成。内嵌 multipart（服务端回显、JSON 字符串包装、双层网关包装、同行前缀 + 闭合行尾随字符）先于键值正则处理，network_detail 展示/saveTo、network_contract 与报告 note 三路径同口径遮蔽；转义还原逐字符处理 \\、\t、\uXXXX，普通段值的字面反斜杠不被加倍。camelCase 复合秘密键（pinCode/authCode）与非法 JSON 退化路径的转义嵌套键同样遮蔽；auth/pin/code 按词边界判定，不误杀 author/shipping/spinner/shoppingCode 等业务参数；one-time-code 在 URL/kv 与字段判定同口径。
+
+### 已知边缘（记录备查，不阻塞）
+
+- hash 值含字面 ` & ` 或 `%26` 时展示层可能失真（秘密仍遮蔽，无泄漏）。
+- 值内嵌 kv（`q=token=abc`，token 前是 `=` 而非分隔符）与双层转义 `\\"code\\"` 暂不覆盖。
+- `isSecretField` 的 hint 跨字段空格拼接可能组合命中（过度遮蔽方向，安全侧）。
+- `withinText` 作用域容器比较为 O(候选²×12 层)，千级同名候选的极端页面可能秒级同步阻塞；常规页面（<100 候选）<40ms。
+- multipart 无引号 `name=password`（RFC token 形态）与 `name = "password"`（等号带空格）不匹配；真实浏览器 FormData 恒产生带引号紧凑形态，仅畸形/手工构造正文可达。值内嵌完整 delimiter 行时 split 切段尾段原样保留（该值本就不合法，失真方向）。
+- 超 256KB 正文的 saveTo 兜底只保留头部且不跑脱敏（contract 路径对 bounded 头部仍遮蔽），超限场景三路径口径有差异；detail 默认 bodyLimit 截断点恰落在 JSON 包装 multipart 值内部时，值前半可能放行（saveTo 全量路径安全）。
+
+### 评审修复
+
+- `network_wait` 只统计已完成请求，目标不被后续大量 pending 挤出窗口；扩展侧超时预算与 schema 的 120 s 上限对齐。
+- `record_stop` 报告正文回收并发化（8 路），超时预算提升至 120 s，慢 CDP 下不再连 steps 一起丢；无 name 无 saveTo 时报告 markdown 直接随结果返回。
+- `withinText` 沿祖先链（含 Shadow DOM host）定位作用域容器，深层嵌套不再失效；body/html 永不作为点击候选。
+- `inspect_form` 对 type=text 的秘密/验证码字段（name/id/aria-label/autocomplete 命中敏感词）也只回 `hasValue`；字段数恰好等于 maxFields 时不误报 truncated。秘密字段判定统一到 `text-utils.isSecretField`，`read_page` 与录制器同口径：type=text 的票据/PIN/授权码字段 read_page 只报告 `••••`，录制存 `{{字段名}}` 占位符、回放经 variables 注入，明文不进 flows JSON。
+- 重放 overrides 禁止 `__proto__/constructor/prototype`，存在性检查改用 own-property，继承键不能注入新字段。
+- `click(waitText)` 超时错误注明"已点击"，避免模型重复提交。
+- `record_delete` 一并清理 `.report.md`；`record_export_json` 附带报告文件。
+- `network_list/network_detail` 的 URL 与新工具同口径脱敏。
+
 ## [2.5.0] — 2026-11-05
 
 全量代码评审后的修复与增强。重点是**录制子系统**（2.4.0 主打功能实际多处不可用）、

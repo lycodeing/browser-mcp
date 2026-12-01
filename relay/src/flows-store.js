@@ -54,11 +54,13 @@ function gifPath(name) {
  * 覆盖为当前 FLOW_VERSION。否则扩展侧一旦传错（如 version:99），会出现"保存成功但
  * loadFlow 拒绝读取"的死锁——version 是格式兼容判据，必须由写入方（relay）说了算。
  */
-export async function saveFlow(name, json, gifBuffer) {
+export async function saveFlow(name, json, gifBuffer, researchReport = null) {
   const safe = sanitizeName(name);
   await fsp.mkdir(flowsDir, { recursive: true });
-  const payload = { ...json, version: FLOW_VERSION };
+  const payload = { ...json, ...(researchReport ? { researchReport } : {}), version: FLOW_VERSION };
   await fsp.writeFile(jsonPath(safe), JSON.stringify(payload, null, 2), 'utf8');
+  const reportPath = researchReport ? path.join(flowsDir, `${safe}.report.md`) : null;
+  if (reportPath) await fsp.writeFile(reportPath, researchReport.markdown, 'utf8');
   if (gifBuffer && gifBuffer.length > 0) {
     await fsp.writeFile(gifPath(safe), gifBuffer);
   }
@@ -66,6 +68,7 @@ export async function saveFlow(name, json, gifBuffer) {
     name: safe,
     jsonPath: jsonPath(safe),
     gifPath: gifBuffer && gifBuffer.length > 0 ? gifPath(safe) : null,
+    reportPath,
   };
 }
 
@@ -123,7 +126,7 @@ export async function loadFlow(name) {
 }
 
 /**
- * 删除流程的 .json 与 .gif。返回 true 表示确实删除了文件，false 表示流程不存在。
+ * 删除流程的 .json、.gif 与 .report.md。返回 true 表示确实删除了文件，false 表示流程不存在。
  * 不存在的流程不算错误——调用方据此给用户"未找到"而非"删除失败"的提示。
  */
 export async function deleteFlow(name) {
@@ -137,6 +140,9 @@ export async function deleteFlow(name) {
   try {
     await fsp.unlink(gifPath(safe));
   } catch { /* 无 GIF 时静默（captureGif:false 或旧版本录制） */ }
+  try {
+    await fsp.unlink(path.join(flowsDir, `${safe}.report.md`));
+  } catch { /* 无调研报告时静默（captureNetwork:false 或旧版本录制） */ }
   return true;
 }
 
@@ -160,6 +166,11 @@ export async function exportFlow(name, destDir, format) {
     const dest = path.join(destDir, `${safe}.json`);
     await fsp.copyFile(jsonPath(safe), dest);
     exported.push(dest);
+    try {
+      const reportDest = path.join(destDir, `${safe}.report.md`);
+      await fsp.copyFile(path.join(flowsDir, `${safe}.report.md`), reportDest);
+      exported.push(reportDest);
+    } catch { /* 无调研报告时静默跳过 */ }
   }
   if (wantGif) {
     try {

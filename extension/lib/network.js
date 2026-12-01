@@ -1,8 +1,14 @@
 // 网络请求缓冲与格式化的纯逻辑。只存元数据和头，响应体按需向浏览器取。
 
 import { safeSlice, wellFormed } from './text.js';
+import { safeUrl } from './network-contract.js';
 
-const SENSITIVE_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie']);
+export { redactText, buildContract, buildResearchReport, buildReplayPlan, safeUrl } from './network-contract.js';
+
+const SENSITIVE_HEADERS = new Set([
+  'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'cftk',
+  'x-api-key', 'x-auth-token', 'x-csrf-token', 'x-xsrf-token',
+]);
 const POST_DATA_KEEP = 8 * 1024;
 
 export function parseStatusFilter(input) {
@@ -122,14 +128,16 @@ export function createNetworkStore({ capacity = 1000 } = {}) {
     },
 
     /** 返回 { items, total }；total 为过滤前的缓冲条数 */
-    query({ urlPattern, method, status, failedOnly = false, limit = 100 } = {}) {
+    query({ urlPattern, method, status, failedOnly = false, finishedOnly = false, limit = 100, sinceSeq = 0 } = {}) {
       const range = status != null && status !== '' ? parseStatusFilter(status) : null;
       const m = method ? String(method).toUpperCase() : null;
       let items = entries.filter((e) =>
-        (!urlPattern || e.url.includes(urlPattern))
+        e.seq > sinceSeq
+        && (!urlPattern || e.url.includes(urlPattern))
         && (!m || e.method.toUpperCase() === m)
         && (!range || (e.status != null && e.status >= range.lo && e.status <= range.hi))
-        && (!failedOnly || isFailedEntry(e)));
+        && (!failedOnly || isFailedEntry(e))
+        && (!finishedOnly || e.finished));
       items = items.slice(-limit);
       return { items, total: entries.length };
     },
@@ -177,7 +185,7 @@ export function formatList(items, { total, label = '' } = {}) {
     if (failed) note = failureReason(e.failed);
     else if (e.status >= 500) note = 'HTTP 5xx';
     else if (e.status >= 400) note = 'HTTP 4xx';
-    return `#${String(e.seq).padEnd(4)} ${e.method.padEnd(5)} ${st} [${(e.type || 'Other').slice(0, 9).padEnd(9)}] ${wellFormed(e.url)}${note ? `  ${note}` : ''}`;
+    return `#${String(e.seq).padEnd(4)} ${e.method.padEnd(5)} ${st} [${(e.type || 'Other').slice(0, 9).padEnd(9)}] ${wellFormed(safeUrl(e.url))}${note ? `  ${note}` : ''}`;
   });
   const head = `Network (${items.length} of ${total}${label ? `, ${label}` : ''}):`;
   return `${head}\n\n${lines.join('\n')}`;
@@ -198,7 +206,7 @@ export function formatDetail(e, { rawHeaders = false, requestBody = '', response
   const dur = e.durationMs != null ? `  (${(e.durationMs / 1000).toFixed(1)}s)` : '';
   const status = e.failed ? `FAILED ${failureReason(e.failed)}` : `${e.status ?? '---'} ${e.statusText || ''}`.trim();
   const parts = [
-    `#${e.seq} ${e.method} ${wellFormed(e.url)}  → ${status}${dur}`,
+    `#${e.seq} ${e.method} ${wellFormed(safeUrl(e.url))}  → ${status}${dur}`,
     'Request headers', formatHeaders(e.requestHeaders, rawHeaders),
   ];
   if (requestBody) parts.push(requestBody);
