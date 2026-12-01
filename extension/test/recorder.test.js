@@ -14,6 +14,10 @@ const RECORDER_SRC = readFileSync(
   path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'content-scripts', 'recorder.js'),
   'utf8',
 );
+const TEXT_UTILS_SRC = readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'content-scripts', 'text-utils.js'),
+  'utf8',
+);
 
 // ── 最小 DOM mock ─────────────────────────────────────────────────────────────
 // 覆盖 recorder 用到的 API：tagName/children/parentElement/id/attributes/
@@ -84,6 +88,9 @@ function buildDocument({ bodyKids = [] } = {}) {
 function loadRecorder({ doc, frameId } = {}) {
   const sandbox = { setTimeout, clearTimeout, Date, Math, JSON, Error, Promise };
   if (frameId !== undefined) sandbox.__recorderFrameId = frameId;
+  // 与真实注入顺序一致：text-utils 先于 recorder，秘密字段判定走共享 isSecretField。
+  // eslint-disable-next-line no-new-func
+  new Function('globalThis', TEXT_UTILS_SRC)(sandbox);
   // eslint-disable-next-line no-new-func
   const factory = new Function('globalThis', 'document', RECORDER_SRC
     + '\n;return globalThis.__recorder;');
@@ -670,4 +677,22 @@ test('组合状态超时后自动复位，不永久吞事件', async () => {
   // 超时不吞：这一笔应被录下来（而不是被挂起状态吞掉）
   assert.ok(events.length >= 1, '超时后输入应恢复录制');
   assert.equal(events[events.length - 1].step.args.value, '中间态');
+});
+
+test('R3: type=text 秘密字段录制为 {{字段名}} 占位符，明文不进 flows', async () => {
+  const doc = buildDocument();
+  const { recorder } = loadRecorder({ doc });
+  const events = [];
+  recorder.start((r) => events.push(r));
+
+  const code = new MockElement('input', { attrs: { type: 'text', name: 'smsCode', placeholder: '验证码' } });
+  code.type = 'text';
+  code.value = '998877';
+  dispatch(doc, 'input', code);
+  await new Promise(r => setTimeout(r, 360));
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0].step.args.value, '{{smsCode}}');
+  assert.ok(!JSON.stringify(events).includes('998877'));
+  assert.match(events[0].step.note, /秘密字段，回放时注入/);
 });

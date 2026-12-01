@@ -55,5 +55,20 @@
       .trim();
   }
 
-  globalThis.__textUtils = { wellFormed, safeSlice, normText, normTextKeepLines, clipText };
+  // 秘密字段判定：与 lib/network-contract.js 的 SECRET_KEY、research-tools.js 的
+  // SECRET_FIELD 同口径（三处改动必须同步）。read_page / recorder / inspect_form
+  // 共用，保证 type=text 的验证码/票据/PIN 字段与 password 一样不输出明文。
+  const SECRET_FIELD = /(secret|seed|token|pass(word)?|passwd|credential|authorization|cookie|csrf|xsrf|cftk|otp|totp|(?:^|[^a-z])pin(?:[^a-z]|$)|(?:^|[^a-z])pin.*code|(?:^|[^a-z])auth(?:[^a-z]|$)|authcode|mfa.*code|.*regcode|api[-_]?key|access[-_]?key|private[-_]?key|security[-_]?answer|ticket|session|jwt|signature|verify.*code|sms.*code|(?:^|[^a-z])code(?:[^a-z]|$)|bearer|one-time-code)/i;
+
+  function isSecretField(el) {
+    if (!el) return false;
+    if (el.type === 'password') return true;
+    const attr = name => (el.getAttribute && el.getAttribute(name)) || '';
+    // name/id/autocomplete 在真实 DOM 是 IDL 属性，mock 环境可能只有 attrs；两路都取。
+    const hint = [el.name || attr('name'), el.id || attr('id'), attr('aria-label'),
+      el.placeholder || attr('placeholder'), el.autocomplete || attr('autocomplete')].join(' ');
+    return SECRET_FIELD.test(hint);
+  }
+
+  globalThis.__textUtils = { wellFormed, safeSlice, normText, normTextKeepLines, clipText, isSecretField };
 })();

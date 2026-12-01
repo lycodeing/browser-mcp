@@ -125,6 +125,11 @@ const SCHEMAS = {
     tabId: lenientTabId(),
     ref: z.string().optional().describe('Element ref from read_page or find; prefer over coordinate'),
     coordinate: Coordinate.optional().describe(COORDINATE_DESC + '; in screenshot pixels if no ref'),
+    text: z.string().optional().describe('Visible text to click; supports ordinary span/custom controls. Do not combine with ref/coordinate'),
+    withinText: z.string().optional().describe('Restrict text click to the smallest ancestor containing this text, e.g. a row or section'),
+    exact: bool().optional().default(true).describe('Match the complete visible text. Default true'),
+    scope: z.enum(['page', 'visible-dialog']).optional().default('page').describe('Limit text click to a visible dialog/drawer when requested'),
+    waitText: z.string().optional().describe('After clicking, wait for this visible text before returning'),
     button: z.enum(['left', 'right', 'middle']).optional().default('left').describe('Mouse button. Default left'),
     double: bool().optional().default(false).describe('Double-click. Default false'),
     triple: bool().optional().default(false).describe('Triple-click. Default false'),
@@ -203,6 +208,25 @@ const SCHEMAS = {
     failedOnly: bool().optional().default(false).describe('Network failures and HTTP status >= 400. Default false'),
     limit: num(z.number().min(1).max(1000)).optional().default(100).describe('Max entries to return. Default 100'),
     clear: bool().optional().default(false).describe('Clear the buffer after reading (seq is not reset)'),
+    sinceSeq: num(z.number().int().min(0)).optional().default(0).describe('Only include requests newer than this sequence number; prevents matching a previous action'),
+  },
+  network_wait: {
+    tabId: lenientTabId(),
+    urlPattern: z.string().min(1).describe('URL substring to wait for'),
+    method: z.string().optional().describe('HTTP method filter, case-insensitive'),
+    sinceSeq: num(z.number().int().min(0)).optional().default(0).describe('Only match requests newer than this sequence number'),
+    timeoutMs: num(z.number().int().min(100).max(120000)).optional().default(15000).describe('Max wait in milliseconds'),
+  },
+  network_contract: {
+    tabId: lenientTabId(),
+    seq: num(z.number().int().min(1)).describe('Request number from network_list/network_wait'),
+  },
+  request_replay: {
+    tabId: lenientTabId(),
+    seq: num(z.number().int().min(1)).describe('Captured request to replay in its current page origin'),
+    dryRun: bool().optional().default(true).describe('Preview only by default; false sends the request'),
+    allowWrite: bool().optional().default(false).describe('Required with dryRun:false for methods other than GET/HEAD'),
+    overrides: z.record(z.union([z.string(), z.number(), z.boolean()])).optional().describe('Existing request-body fields to replace; URL, cookies and authorization cannot be overridden'),
   },
   network_detail: {
     tabId: lenientTabId(),
@@ -211,7 +235,8 @@ const SCHEMAS = {
       .describe('Max response body characters returned inline'),
     rawHeaders: bool().optional().default(false).describe('Show authorization/cookie header values as-is instead of masked. Default false')
       .describe('Show authorization/cookie header values as-is instead of masked'),
-    saveTo: z.string().optional().describe('Absolute local path to save the full response body'),
+    rawBody: bool().optional().default(false).describe('Return/save unredacted request and response bodies. Default false masks secrets in text bodies'),
+    saveTo: z.string().optional().describe('Absolute local path to save the response body; redacted by default (bodies over 256KB keep only the head plus a notice), rawBody:true saves the full original'),
   },
   tabs_list: {
     group: z.string().optional().describe('Filter by group name'),
@@ -221,6 +246,17 @@ const SCHEMAS = {
     active: bool().optional().describe('Focus the new tab, default true'),
     group: z.string().min(1).max(40).optional()
       .describe('Group name, found or created in the tab\'s window'),
+  },
+  tab_workspace: {
+    sourceTabId: lenientTabId().describe('Existing tab whose URL/login context should be reused'),
+    active: bool().optional().default(true).describe('Focus the new tab. Default true'),
+    group: z.string().min(1).max(40).optional().describe('Group for the new automation workspace'),
+  },
+  inspect_form: {
+    tabId: lenientTabId(),
+    scope: z.enum(['visible-dialog', 'page']).optional().default('visible-dialog').describe('Inspect visible dialogs/drawers or the whole page'),
+    includeValues: bool().optional().default(false).describe('Include non-password field values; password values are never returned'),
+    maxFields: num(z.number().int().min(1).max(100)).optional().default(50).describe('Maximum fields per frame'),
   },
   tab_close: {
     tabIds: lenientNumberArray().describe('Target tabs'),
@@ -349,11 +385,12 @@ const SCHEMAS = {
   record_start: {
     tabId: lenientTabId(),
     captureGif: bool().optional().default(true).describe('Capture a screenshot per event for GIF export. Default true'),
+    captureNetwork: bool().optional().default(false).describe('Associate captured network requests with recorded steps and save a redacted research report. Default false'),
   },
   record_stop: {
     tabId: lenientTabId(),
     name: z.string().min(1).max(60).optional().describe('Flow name; when given the recording is saved to ~/.browser-mcp/flows/<name>.json. Default: not saved, steps are only returned'),
-    saveTo: z.string().optional().describe('Absolute file path to also copy the flow JSON to (must be absolute)'),
+    saveTo: z.string().optional().describe('Absolute file path: with a name, also copies the flow JSON there; without a name, exports the research report markdown there'),
   },
   record_list: {},
   record_run: {
@@ -382,7 +419,7 @@ const SCHEMAS = {
 const DESCRIPTIONS = {
   computer: 'Control the browser with mouse, keyboard, and screenshots. For most flows prefer: read_page → find → form_input → click via ref. Use computer only when you need drag, zoom, hover, or multi-step interactions.',
   screenshot: 'Take a screenshot of the tab viewport. Images are costly in tokens: prefer read_page/find with ref for locating elements, and use screenshot only when visual confirmation is needed. Use saveTo to write to disk and keep context small.',
-  click: 'Click an element by ref (preferred) or by coordinate. Use read_page or find to get refs.',
+  click: 'Click an element by ref, coordinate, or exact visible text. withinText scopes text to a row/section and scope:"visible-dialog" to a dialog; ambiguous matches return candidates instead of clicking blindly.',
   sleep: 'Wait for a fixed number of seconds. Prefer wait_for with a condition over blind sleeps.',
   read_page: 'Get accessibility tree of the page. Use filter="interactive" for inputs/buttons only.',
   find: 'Find page elements by keyword. Use exact visible text (e.g. "Submit", "Add to cart").',
@@ -395,9 +432,14 @@ const DESCRIPTIONS = {
   resize_window: 'Resize the browser window.',
   read_console_messages: 'Read buffered browser console messages from a tab.',
   network_list: 'List captured network requests on a tab (only after the debugger is attached). Returns #N, method, status/failure, URL. Use filters to narrow; clear to reset buffer.',
-  network_detail: 'Get full request/response headers and body for one request from network_list. Response body is truncated at bodyLimit; use saveTo to write full body to disk. auth/cookie headers are masked unless rawHeaders:true.',
+  network_detail: 'Get request/response details by sequence. Text bodies and auth/cookie headers are masked by default; rawHeaders:true reveals headers and rawBody:true reveals/saves body secrets.',
+  network_wait: 'Wait for a completed request matching URL/method after sinceSeq and return its redacted JSON contract. Use network_list first to get sinceSeq; multiple matches return candidates instead of guessing.',
+  network_contract: 'Return a structured request/response contract for a captured request. Preserves real field names and parameter shapes while masking credentials, MFA secrets and tokens.',
+  request_replay: 'Replay a captured request using the current page origin and cookies. Defaults to a redacted dry-run; dryRun:false requires allowWrite:true for non-GET/HEAD. Only existing body fields may be overridden; URL, Cookie and Authorization cannot.',
   tabs_list: 'List all tabs with id, title, URL, window, group, and active marker. Use this to discover valid tabIds.',
   tab_create: 'Open a new tab (optionally with URL and group). active defaults to true; background tabs get throttled. Returns tab id and URL.',
+  tab_workspace: 'Open a fresh tab at the source tab URL, optionally grouped, then probe content-script/CDP readiness. The source tab is never closed; recovery guidance is returned when CDP is unavailable. Only the URL is copied: POST-rendered pages and one-time-token links may not reproduce in the new tab.',
+  inspect_form: 'Summarize visible dialog/drawer or page fields, switches, select options and actions across frames. Returns refs for direct input/click; password values are never returned.',
   tab_close: 'Close one or more tabs by id.',
   tab_activate: 'Focus a tab and its window.',
   tab_reload: 'Reload a tab, optionally bypassing cache.',
@@ -415,7 +457,7 @@ const DESCRIPTIONS = {
   intercept_add: 'Intercept and mock network requests on a tab (CDP Fetch). Add a rule that matches requests by URL wildcard (and optionally method): fail aborts them with a network error, fulfill answers with a mock status/headers/body (text via body, binary via bodyBase64, up to 1 MB), delay holds them for delayMs. The first matching rule wins. Cross-origin mocks get access-control-allow-origin echoed and access-control-allow-credentials added, and CORS preflights are answered automatically. Rules last until intercept_remove, the tab closes, or the debugger detaches (DevTools opened); they survive extension restarts. Mocked requests still show up in network_list as normal responses.',
   intercept_list: 'List the intercept rules on a tab with their hit counts and whether interception is currently active.',
   intercept_remove: 'Remove one intercept rule by id, or all rules on the tab (omit ruleId), which also turns interception off.',
-  record_start: 'Start recording user interactions on a tab. Events (click, input, key, navigate) are captured as replayable steps. Set captureGif:false to skip GIF frame capture.',
+  record_start: 'Start recording user interactions. captureGif:false skips screenshots; captureNetwork:true associates requests with steps and saves a redacted research report with the flow.',
   record_stop: 'Stop recording and return the captured steps. Provide a name to auto-save to ~/.browser-mcp/flows/<name>.json.',
   record_list: 'List all saved recording flows with name, step count, GIF size, and recording time.',
   record_run: 'Replay a saved flow by name. strict:true (default) stops on first failure; stepDelayMs controls delay between steps.',
@@ -440,23 +482,23 @@ const BASE_TIMEOUTS = {
   computer: 30000, screenshot: 15000, click: 15000, sleep: 12000,
   form_input: 15000, form_input_multi: 30000, navigate: 30000,
   file_upload: 30000, javascript_tool: 30000,
-  network_list: 10000, network_detail: 15000,
-  tabs_list: 5000, tab_create: 40000, tab_close: 10000,
+  network_list: 10000, network_detail: 15000, network_wait: 125000, network_contract: 15000, request_replay: 30000,
+  tabs_list: 5000, tab_create: 40000, tab_workspace: 45000, tab_close: 10000,
   tab_activate: 5000, tab_reload: 20000, tab_duplicate: 20000, tab_group: 10000,
-  find: 15000, read_page: 15000, get_page_text: 15000,
+  find: 15000, read_page: 15000, get_page_text: 15000, inspect_form: 15000,
   resize_window: 10000, read_console_messages: 10000,
   wait_for: 130000, handle_dialog: 5000, save_pdf: 60000,
   cookies: 10000, downloads: 610000,
   performance: 60000, emulate_device: 10000, emulate_network: 10000, emulate_geo: 10000, storage: 10000,
   intercept_add: 10000, intercept_list: 10000, intercept_remove: 10000,
-  record_start: 10000, record_stop: 30000, record_list: 5000,
+  record_start: 10000, record_stop: 125000, record_list: 5000,
   record_run: 300000, // 5 分钟，长流程
   record_delete: 5000, record_export_gif: 10000, record_export_json: 5000,
   state: 5000,
 };
 
 /** 会进扩展侧串行队列的工具；其超时叠加排队等待，避免排队期间被 relay 判超时 */
-const QUEUED_TOOLS = new Set(['computer', 'click', 'form_input', 'form_input_multi', 'navigate', 'file_upload', 'javascript_tool', 'tab_reload', 'storage', 'record_start', 'record_stop', 'record_run']);
+const QUEUED_TOOLS = new Set(['computer', 'click', 'form_input', 'form_input_multi', 'navigate', 'file_upload', 'javascript_tool', 'tab_reload', 'storage', 'record_start', 'record_stop', 'record_run', 'request_replay']);
 
 /** 最终生效的超时表 = 基础表 + 排队工具的 QUEUE_WAIT_MS */
 export const TOOL_TIMEOUTS = Object.fromEntries(
@@ -473,10 +515,13 @@ export const QUEUED_TOOLS_EXPORT = QUEUED_TOOLS;
 // 校验在 handler 内做（SDK 的 tool() 只收 raw shape，收不了带 refine 的 ZodObject），
 // 返回 isError 文本与 zod 校验失败的形态一致，模型可直接自纠错。
 const SHAPE_REFINEMENTS = {
-  // ref 与 coordinate 都 optional，必须至少给一个
-  click: (v) => (v.ref || v.coordinate
-    ? null
-    : 'Provide ref (preferred, from read_page or find) or coordinate [x, y]'),
+  // 三种定位方式互斥；文本作用域不能脱离 text 单独生效。
+  click: (v) => {
+    const methods = [v.ref, v.coordinate, v.text].filter(Boolean).length;
+    if (methods !== 1) return 'Provide exactly one of ref, coordinate [x, y], or text';
+    if (v.text == null && (v.withinText != null || v.waitText != null || v.scope !== 'page')) return 'withinText/waitText/scope require text';
+    return null;
+  },
 };
 
 // MCP 握手时下发给客户端的服务级指引（S13）。BrowserMCP 的 instructions 只有三行却
@@ -794,13 +839,30 @@ async function relay(tool, args) {
 
   // Extension already returns MCP-formatted content
   if (result && result.content) {
+    // 未命名的调研录制也可以只导出报告，不要求先保存成可回放流程。
+    if (result.researchReport && args?.saveTo && !result.saveFlow) {
+      if (!path.isAbsolute(args.saveTo)) {
+        return { content: [{ type: 'text', text: 'Error: saveTo must be an absolute path' }], isError: true };
+      }
+      try {
+        await fsp.mkdir(path.dirname(args.saveTo), { recursive: true });
+        await fsp.writeFile(args.saveTo, result.researchReport.markdown, 'utf8');
+        result.content.push({ type: 'text', text: `Research report saved to ${args.saveTo}` });
+      } catch (e) {
+        return { content: [{ type: 'text', text: `Error: failed to save research report: ${e.message}` }], isError: true };
+      }
+    } else if (result.researchReport && !result.saveFlow) {
+      // 无 name 也无 saveTo：报告不能白算丢弃，直接随结果返回（超长由出口链兜底落盘）。
+      result.content.push({ type: 'text', text: result.researchReport.markdown });
+    }
     // record_stop 保存流程：扩展把 steps（可能含 GIF 帧）带回 relay 落盘
     if (result.saveFlow) {
       try {
         const saved = await saveFlowFromResult(result.saveFlow, args?.saveTo);
         const textItem = result.content.find((c) => c.type === 'text');
         const savedText = `Saved flow "${saved.name}" to ${saved.jsonPath}`
-          + (saved.gifPath ? ` (gif: ${saved.gifPath})` : ' (no gif)');
+          + (saved.gifPath ? ` (gif: ${saved.gifPath})` : ' (no gif)')
+          + (saved.reportPath ? ` (report: ${saved.reportPath})` : '');
         if (textItem) textItem.text += `\n${savedText}`;
         else result.content.push({ type: 'text', text: savedText });
       } catch (e) {
@@ -914,7 +976,7 @@ async function saveFlowFromResult(saveFlow, customSaveTo) {
   if (Array.isArray(frames) && frames.length > 0) {
     gifBuffer = await gifComposer.composeGifBuffer(frames);
   }
-  const saved = await flowsStore.saveFlow(name, flow, gifBuffer);
+  const saved = await flowsStore.saveFlow(name, flow, gifBuffer, saveFlow.researchReport ?? null);
   if (customSaveTo) {
     if (!path.isAbsolute(customSaveTo)) throw new Error('saveTo must be an absolute path');
     await fsp.mkdir(path.dirname(customSaveTo), { recursive: true });

@@ -33,6 +33,7 @@ function setup({
     ensureCdp: async () => {},
     ensureCs: async () => {},
     getElemCoords: async () => elemCoords,
+    findTextTarget: async () => ok([{ type: 'text', text: '{"ref":"ref_3"}' }]),
     refNotFound: (ref) => `Element not found: ${ref}`,
     toCss: (tabId, pt) => {
       const s = shotScale.get(tabId) || 1;
@@ -108,8 +109,16 @@ test('click 缺 ref 与 coordinate 报错', async () => {
   const t = setup();
   const r = await t.toolClick({ tabId: 7 });
   assert.ok(r.isError);
-  assert.match(text(r), /coordinate or ref required/);
+  assert.match(text(r), /coordinate, ref or text required/);
   assert.equal(t.calls.length, 0);
+});
+
+test('click 文本定位得到 ref 后沿用原 CDP 点击链路', async () => {
+  const t = setup();
+  const r = await t.toolClick({ tabId: 7, text: '前往绑定', withinText: '虚拟MFA' });
+  assert.ok(!r.isError, text(r));
+  assert.match(text(r), /text "前往绑定"/);
+  assert.equal(t.calls.filter(c => c.params?.type === 'mousePressed').length, 1);
 });
 
 test('click 缺 tabId 报错', async () => {

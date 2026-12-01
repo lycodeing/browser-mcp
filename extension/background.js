@@ -6,8 +6,9 @@ import { withTimeout } from './lib/timeout.js';
 import { normalizeUrl } from './lib/url.js';
 import { createTabsTool } from './tools/tabs.js';
 import { tabNotFoundMessage } from './lib/tabs.js';
-import { createNetworkStore } from './lib/network.js';
+import { createNetworkStore, redactText } from './lib/network.js';
 import { createNetworkTool } from './tools/network.js';
+import { createNetworkReport } from './tools/network-report.js';
 import { createEmulateTools } from './tools/emulate.js';
 import { createStorageTool } from './tools/storage.js';
 import { createInterceptStore } from './lib/intercept.js';
@@ -152,7 +153,7 @@ async function ensureCs(tabId) {
     // text-utils 必须排第一：其余 content script 的文本归一与截断都依赖 __textUtils
     files: ['content-scripts/text-utils.js', 'content-scripts/accessibility-tree.js',
             'content-scripts/page-bridge.js', 'content-scripts/frame-link.js',
-            'content-scripts/form-value.js', 'content-scripts/recorder.js'],
+            'content-scripts/form-value.js', 'content-scripts/research-tools.js', 'content-scripts/recorder.js'],
   });
 }
 
@@ -319,12 +320,17 @@ async function toolRecordStart(args) {
   if (!Number.isInteger(tabId)) return err('tabId is required');
   if (recordingSessions.has(tabId)) return err(`Already recording tab ${tabId}; call record_stop first`);
   await ensureCs(tabId);
+  if (args.captureNetwork) {
+    await ensureCdp(tabId);
+    tabBuf(tabId).network.clear();
+  }
   const session = {
     tabId,
     startedAt: Date.now(),
     steps: [],
     frames: [],
     captureGif: args.captureGif !== false,
+    captureNetwork: args.captureNetwork === true,
     lastEventAt: Date.now(),
     // GIF 帧抽样：stride=1 表示每个事件都抓帧；超限后 thinFrames 会翻倍
     frameStride: 1,
@@ -340,7 +346,8 @@ async function toolRecordStart(args) {
     return err(`Failed to start recording: ${e.message}`);
   }
   const gif = session.captureGif ? ', GIF frame capture on' : '';
-  return ok([{ type: 'text', text: `Recording started on tab ${tabId} (${frameCount} frame(s)${gif})` }]);
+  const network = session.captureNetwork ? ', network research report on' : '';
+  return ok([{ type: 'text', text: `Recording started on tab ${tabId} (${frameCount} frame(s)${gif}${network})` }]);
 }
 
 async function toolRecordStop(args) {
@@ -376,6 +383,19 @@ async function toolRecordStop(args) {
     text: `Recording stopped: ${steps.length} step(s)${gif}${dropped}\n\n${lines.join('\n') || '(no steps)'}\n\n${JSON.stringify(steps)}`,
   }]);
 
+  if (session.captureNetwork) {
+    try {
+      result.researchReport = await createNetworkReport({
+        store: tabBuf(tabId).network, steps, recordedAt: flow.recordedAt,
+        getBodies: entry => networkRawBodies(tabId, entry),
+        waitForIdle: () => toolWaitFor({ tabId, condition: 'network_idle', idleMs: 300, timeoutMs: 5000 }),
+      });
+      result.content.push({ type: 'text', text: 'Redacted network research report generated' });
+    } catch (e) {
+      result.content.push({ type: 'text', text: `Network report failed: ${redactText(e.message)}; recorded steps are preserved` });
+    }
+  }
+
   if (args.name) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return err(`Relay not connected; cannot save flow "${args.name}". Steps are included above.`);
@@ -383,6 +403,7 @@ async function toolRecordStop(args) {
     const saveFlow = {
       name: args.name,
       flow,
+      ...(result.researchReport ? { researchReport: result.researchReport } : {}),
       frames: frames.map(({ stepIndex, dataUrl, width, height, capturedAt }) =>
         ({ stepIndex, dataUrl, width, height, capturedAt })),
     };
@@ -1322,11 +1343,17 @@ async function toolReadConsole(args) {
   return ok([{type:'text',text:`Console (${msgs.length}${clear?', cleared':''}):\n\n${lines.join('\n')}`}]);
 }
 
+async function probeTab(tabId) {
+  await ensureCs(tabId);
+  await ensureCdp(tabId);
+  return { contentScriptReady: true, cdpAttached: true, lastAttachError: null };
+}
+
 const {
   toolTabsList, toolTabCreate, toolTabClose, toolTabActivate,
-  toolTabReload, toolTabDuplicate, toolTabGroup,
-} = createTabsTool({ chrome, ok, err, waitForLoad, sleep });
-const { toolNetworkList, toolNetworkDetail } = createNetworkTool({ chrome, ok, err, ensureCdp, tabBuf });
+  toolTabReload, toolTabDuplicate, toolTabGroup, toolTabWorkspace,
+} = createTabsTool({ chrome, ok, err, waitForLoad, sleep, probeTab });
+const { toolNetworkList, toolNetworkDetail, toolNetworkContract, toolNetworkWait, toolRequestReplay, rawBodies: networkRawBodies } = createNetworkTool({ chrome, ok, err, ensureCdp, tabBuf, sleep });
 const toolStorage = createStorageTool({ chrome, ok, err });
 const interceptStore = createInterceptStore();
 const intercept = createInterceptTools({
@@ -1522,6 +1549,7 @@ async function toolState() {
     title: tab.title || '',
     frames,
     trackedContexts: frameContexts.get(tabId)?.length ?? 0,
+    cdpAttached: cdpReady.has(tabId),
     pendingDialogs: (buf.dialogs || []).filter(d => !d.answered).length,
     networkBuffered: buf.network.size(),
     consoleErrors: buf.console.filter(m => m.type === 'error').length,
@@ -1729,7 +1757,7 @@ async function toolPerformance(args) {
 
 const { toolEmulateDevice, toolEmulateNetwork, toolEmulateGeo } = createEmulateTools({ chrome, ok, err, ensureCdp, emulatedTabs, networkPresets: NETWORK_PRESETS });
 
-const { toolJavascript, toolGetPageText, toolFileUpload } = createPageTools({
+const { toolJavascript, toolGetPageText, toolFileUpload, toolFindTextTarget, toolInspectForm } = createPageTools({
   chrome, ok, err, ensureCdp, ensureCs, runInRefFrame, getElemCoords, sleep, frameContexts,
 });
 
@@ -1740,6 +1768,8 @@ const {
 } = createComputerTools({
   chrome, ok, err, ensureCdp, ensureCs, getElemCoords, refNotFound, toCss,
   captureScreenshot, shotScale, setDialogMode, clearDialogMode, appendDialogNotes, sleep,
+  findTextTarget: toolFindTextTarget,
+  waitForText: (tabId, text) => toolWaitFor({ tabId, condition: 'element', text }),
 });
 
 const TOOL_MAP = {
@@ -1748,13 +1778,14 @@ const TOOL_MAP = {
   computer: toolComputer, read_page: toolReadPage, find: toolFind,
   screenshot: toolScreenshot, click: toolClick, sleep: toolSleep,
   form_input: toolFormInput, form_input_multi: toolFormInputMulti, navigate: toolNavigate,
-  javascript_tool: toolJavascript, get_page_text: toolGetPageText,
+  javascript_tool: toolJavascript, get_page_text: toolGetPageText, inspect_form: toolInspectForm,
   file_upload: toolFileUpload, resize_window: toolResizeWindow,
   read_console_messages: toolReadConsole,
   network_list: toolNetworkList, network_detail: toolNetworkDetail,
+  network_wait: toolNetworkWait, network_contract: toolNetworkContract, request_replay: toolRequestReplay,
   tabs_list: toolTabsList, tab_create: toolTabCreate, tab_close: toolTabClose,
   tab_activate: toolTabActivate, tab_reload: toolTabReload,
-  tab_duplicate: toolTabDuplicate, tab_group: toolTabGroup,
+  tab_duplicate: toolTabDuplicate, tab_group: toolTabGroup, tab_workspace: toolTabWorkspace,
   storage: toolStorage,
   intercept_add: intercept.intercept_add, intercept_list: intercept.intercept_list, intercept_remove: intercept.intercept_remove,
   wait_for: toolWaitFor, handle_dialog: toolHandleDialog, save_pdf: toolSavePdf,
@@ -1767,7 +1798,7 @@ const TOOL_MAP = {
 
 // wait_for/downloads 的长超时工具放宽 WS 层兜底（relay 侧另有逐工具超时）
 // record_run 内部逐 tool 分发，回放的整体超时由 EXT_TOOL_TIMEOUTS.record_run 兜底
-const EXT_TOOL_TIMEOUTS = { wait_for: 135000, downloads: 620000, save_pdf: 70000, performance: 70000, record_run: 300000 };
+const EXT_TOOL_TIMEOUTS = { wait_for: 135000, downloads: 620000, save_pdf: 70000, performance: 70000, record_run: 300000, network_wait: 125000, record_stop: 120000 };
 
 // ── Response helpers ──────────────────────────────────────────────────────────
 function ok(content) { return { content }; }

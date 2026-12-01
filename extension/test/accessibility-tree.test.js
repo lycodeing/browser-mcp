@@ -571,3 +571,14 @@ test('S18：* 标记不破坏子 frame 的 ref 前缀（prefixTreeRefs 联动）
   assert.match(out, /\* \[f3\.ref_1\] button "新的"/, '带标记的行也要加前缀');
   assert.match(out, /\[f3\.ref_2\] textbox "x"/, '普通行照常加前缀');
 });
+
+test('R3: type=text 的秘密字段（ticket/pinCode/authCode）read_page 也只报告有值', () => {
+  for (const name of ['ticket', 'pinCode', 'authCode', 'smsCode']) {
+    const el = new MockElement('input', { type: 'text', attrs: { name, 'aria-label': name } });
+    el.value = `${name}-SECRET-VALUE`;
+    const { tree } = fresh([el]);
+    const out = tree.generate().tree;
+    assert.ok(!out.includes(`${name}-SECRET-VALUE`), `${name} 明文不应进 read_page`);
+    assert.match(out, /value="••••"/);
+  }
+});
